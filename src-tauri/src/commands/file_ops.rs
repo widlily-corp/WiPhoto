@@ -436,8 +436,8 @@ pub async fn list_trash() -> Result<Vec<TrashItem>, String> {
                 let is_raw = crate::models::image_info::RAW_EXTENSIONS.contains(&ext.as_str());
 
                 let path_str = path.to_string_lossy().to_string();
-                let thumbnail =
-                    super::thumbnails::get_or_generate_thumbnail_sync(&path_str).unwrap_or_default();
+                let thumbnail = super::thumbnails::get_or_generate_thumbnail_sync(&path_str)
+                    .unwrap_or_default();
 
                 TrashItem {
                     filename,

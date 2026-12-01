@@ -222,10 +222,7 @@ pub fn sync_xmp_sidecar(image_path: String, metadata: XmpMetadata) -> Result<(),
 }
 
 #[tauri::command(rename = "sync_xmp_sidecar")]
-pub async fn sync_xmp_sidecar_cmd(
-    image_path: String,
-    metadata: XmpMetadata,
-) -> Result<(), String> {
+pub async fn sync_xmp_sidecar_cmd(image_path: String, metadata: XmpMetadata) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || sync_xmp_sidecar(image_path, metadata))
         .await
         .map_err(|e| format!("Task join error: {}", e))?

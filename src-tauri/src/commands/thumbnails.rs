@@ -392,8 +392,24 @@ fn encode_asset_url_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for byte in path.as_bytes() {
         match byte {
-            b'%' | b'#' | b'?' | b' ' | b'&' | b'+' | b'"' | b'<' | b'>' | b'|' | b'^'
-            | b'`' | b'{' | b'}' | b'[' | b']' | 0x00..=0x1F | 0x7F => {
+            b'%'
+            | b'#'
+            | b'?'
+            | b' '
+            | b'&'
+            | b'+'
+            | b'"'
+            | b'<'
+            | b'>'
+            | b'|'
+            | b'^'
+            | b'`'
+            | b'{'
+            | b'}'
+            | b'['
+            | b']'
+            | 0x00..=0x1F
+            | 0x7F => {
                 let _ = write!(out, "%{:02X}", byte);
             }
             _ => out.push(*byte as char),
@@ -421,10 +437,7 @@ mod tests {
     #[test]
     fn test_get_image_url_encodes_reserved_chars() {
         let url = get_image_url("C:/photos/my #1 photo?.jpg".into());
-        assert_eq!(
-            url,
-            "asset://localhost/C:/photos/my%20%231%20photo%3F.jpg"
-        );
+        assert_eq!(url, "asset://localhost/C:/photos/my%20%231%20photo%3F.jpg");
         let path_part = url.strip_prefix("asset://localhost/").unwrap();
         assert_eq!(
             crate::decode_percent(path_part),

@@ -597,8 +597,11 @@ pub fn get_all_images() -> Result<Vec<ImageInfo>> {
     })
 }
 
+/// Geotagged image tuple: (path, filename, latitude, longitude, thumbnail, rating)
+pub type GeotaggedImageRow = (String, String, f64, f64, String, u8);
+
 /// Retrieve only geotagged image rows needed for map clustering
-pub fn get_geotagged_images() -> Result<Vec<(String, String, f64, f64, String, u8)>> {
+pub fn get_geotagged_images() -> Result<Vec<GeotaggedImageRow>> {
     let _ = ensure_db_initialized();
     with_db(|conn| {
         let mut stmt = conn.prepare(
@@ -771,7 +774,10 @@ pub fn rename_image_path(old_path: &str, new_path: &str, new_filename: &str) -> 
     let _ = ensure_db_initialized();
     with_db(|conn| {
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM images WHERE path = ? AND ? != ?", params![new_path, old_path, new_path])?;
+        tx.execute(
+            "DELETE FROM images WHERE path = ? AND ? != ?",
+            params![new_path, old_path, new_path],
+        )?;
         tx.execute(
             "UPDATE images SET path = ?, filename = ? WHERE path = ?",
             params![new_path, new_filename, old_path],
@@ -893,7 +899,10 @@ mod tests {
         // Re-saving via save_images_batch must preserve stored embedding
         save_images_batch(&[(&info, 200)]).unwrap();
         let fetched = get_image_embedding(&info.path).unwrap();
-        assert_eq!(fetched.as_ref().map(|v| v.len()), Some(crate::onnx::EMBEDDING_DIM));
+        assert_eq!(
+            fetched.as_ref().map(|v| v.len()),
+            Some(crate::onnx::EMBEDDING_DIM)
+        );
 
         // LIKE wildcard '_' in folder name must not match 'myXphotos'
         let other = ImageInfo::new("C:/myXphotos/b.jpg");

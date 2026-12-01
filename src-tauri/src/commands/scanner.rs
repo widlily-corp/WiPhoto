@@ -39,7 +39,11 @@ static ONNX_QUEUE_TX: Lazy<mpsc::Sender<(u64, Vec<PathBuf>)>> = Lazy::new(|| {
                     let (analysis, embedding, _decoded) = if model_init {
                         crate::onnx::analyze_and_extract_embedding(&file_path)
                     } else {
-                        (None, crate::onnx::extract_image_embedding(&file_path), false)
+                        (
+                            None,
+                            crate::onnx::extract_image_embedding(&file_path),
+                            false,
+                        )
                     };
                     batch.push((path_str, analysis, embedding));
 

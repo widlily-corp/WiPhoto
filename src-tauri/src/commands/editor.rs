@@ -321,29 +321,26 @@ fn save_edited_core(
 
     let temp_path = format!("{}.{}.tmp", save_path, uuid::Uuid::new_v4());
 
-    let write_res: Result<(), String> = (|| {
-        match save_ext.as_str() {
-            "jpg" | "jpeg" => {
-                let q = quality.unwrap_or(95);
-                let file = fs::File::create(&temp_path).map_err(|e| e.to_string())?;
-                let writer = BufWriter::new(file);
-                let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(writer, q);
-                img.write_with_encoder(encoder).map_err(|e| e.to_string())
-            }
-            "avif" => {
-                let q = quality.unwrap_or(80);
-                let file = fs::File::create(&temp_path).map_err(|e| e.to_string())?;
-                let writer = BufWriter::new(file);
-                let encoder =
-                    image::codecs::avif::AvifEncoder::new_with_speed_quality(writer, 4, q);
-                img.write_with_encoder(encoder).map_err(|e| e.to_string())
-            }
-            _ => {
-                let fmt = ImageFormat::from_extension(&save_ext)
-                    .ok_or_else(|| format!("Unsupported output image format: '{}'", save_ext))?;
-                img.save_with_format(&temp_path, fmt)
-                    .map_err(|e| e.to_string())
-            }
+    let write_res: Result<(), String> = (|| match save_ext.as_str() {
+        "jpg" | "jpeg" => {
+            let q = quality.unwrap_or(95);
+            let file = fs::File::create(&temp_path).map_err(|e| e.to_string())?;
+            let writer = BufWriter::new(file);
+            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(writer, q);
+            img.write_with_encoder(encoder).map_err(|e| e.to_string())
+        }
+        "avif" => {
+            let q = quality.unwrap_or(80);
+            let file = fs::File::create(&temp_path).map_err(|e| e.to_string())?;
+            let writer = BufWriter::new(file);
+            let encoder = image::codecs::avif::AvifEncoder::new_with_speed_quality(writer, 4, q);
+            img.write_with_encoder(encoder).map_err(|e| e.to_string())
+        }
+        _ => {
+            let fmt = ImageFormat::from_extension(&save_ext)
+                .ok_or_else(|| format!("Unsupported output image format: '{}'", save_ext))?;
+            img.save_with_format(&temp_path, fmt)
+                .map_err(|e| e.to_string())
         }
     })();
 
@@ -374,16 +371,16 @@ fn save_edited_core(
 
     if !ops_desc.is_empty() {
         let entry = format!("Applied edits: {}", ops_desc.join(", "));
-        let (rating, label, flag, tags) =
-            match crate::commands::xmp::read_xmp_sidecar(path.clone()) {
-                Ok(Some(existing)) => (
-                    existing.rating,
-                    existing.color_label,
-                    existing.flag_status,
-                    existing.tags,
-                ),
-                _ => (0, String::new(), String::new(), vec![]),
-            };
+        let (rating, label, flag, tags) = match crate::commands::xmp::read_xmp_sidecar(path.clone())
+        {
+            Ok(Some(existing)) => (
+                existing.rating,
+                existing.color_label,
+                existing.flag_status,
+                existing.tags,
+            ),
+            _ => (0, String::new(), String::new(), vec![]),
+        };
 
         let _ = crate::commands::xmp::write_xmp_sidecar(
             path.clone(),
@@ -679,7 +676,8 @@ mod tests {
         let src_png = temp_dir.join("src.png");
         let out_png = temp_dir.join("out.png");
 
-        let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(8, 8, image::Rgba([128, 64, 32, 255])));
+        let img =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(8, 8, image::Rgba([128, 64, 32, 255])));
         img.save_with_format(&src_png, ImageFormat::Png).unwrap();
 
         let ops = vec![

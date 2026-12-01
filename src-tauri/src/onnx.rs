@@ -108,9 +108,7 @@ pub fn init_model() -> Result<(), String> {
         !model_path.exists() || fs::metadata(&model_path).map(|m| m.len()).unwrap_or(0) == 0;
 
     if needs_download {
-        log::info!(
-            "ONNX model not found or empty. Downloading YOLOv8n from GitHub Releases..."
-        );
+        log::info!("ONNX model not found or empty. Downloading YOLOv8n from GitHub Releases...");
         if let Err(e) = download_model(&model_path) {
             log::warn!(
                 "Failed to download ONNX model: {}. Falling back to offline dummy ONNX model...",
