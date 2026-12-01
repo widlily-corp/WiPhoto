@@ -1,6 +1,18 @@
 use crate::models::image_info::{FaceEmbedding, ImageInfo};
+use once_cell::sync::Lazy;
+#[cfg(not(test))]
+use once_cell::sync::OnceCell;
+#[cfg(test)]
+use parking_lot::Mutex;
+#[cfg(not(test))]
+use r2d2::Pool;
+#[cfg(not(test))]
+use r2d2_sqlite::SqliteConnectionManager;
+use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, Result};
 use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
@@ -21,14 +33,6 @@ fn get_db_path() -> PathBuf {
     let _ = fs::create_dir_all(&dir);
     dir.join("library.db")
 }
-
-use once_cell::sync::Lazy;
-#[cfg(test)]
-use parking_lot::Mutex;
-#[cfg(not(test))]
-use r2d2::Pool;
-#[cfg(not(test))]
-use r2d2_sqlite::SqliteConnectionManager;
 
 #[cfg(test)]
 fn open_conn_raw() -> Result<Connection> {
@@ -52,7 +56,6 @@ static DB_POOL: Lazy<std::result::Result<Pool<SqliteConnectionManager>, String>>
         let path = get_db_path();
         let manager = SqliteConnectionManager::file(path).with_init(|c| {
             c.busy_timeout(std::time::Duration::from_millis(5000))?;
-            c.pragma_update(None, "journal_mode", "WAL")?;
             c.pragma_update(None, "synchronous", "NORMAL")?;
             Ok(())
         });
@@ -65,6 +68,13 @@ static DB_POOL: Lazy<std::result::Result<Pool<SqliteConnectionManager>, String>>
 #[cfg(test)]
 static TEST_CONNS: Lazy<Mutex<HashMap<std::thread::ThreadId, Connection>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+static TEST_INIT_THREADS: Lazy<Mutex<HashSet<std::thread::ThreadId>>> =
+    Lazy::new(|| Mutex::new(HashSet::new()));
+
+#[cfg(not(test))]
+static DB_INITIALIZED: OnceCell<()> = OnceCell::new();
 
 pub fn with_db<F, R>(f: F) -> Result<R>
 where
@@ -101,9 +111,43 @@ where
     }
 }
 
-/// Initialize the SQLite database and create the images table if not exists
+fn ensure_db_initialized() -> Result<()> {
+    #[cfg(not(test))]
+    {
+        if DB_INITIALIZED.get().is_some() {
+            return Ok(());
+        }
+        init_db()
+    }
+    #[cfg(test)]
+    {
+        let tid = std::thread::current().id();
+        if TEST_INIT_THREADS.lock().contains(&tid) {
+            return Ok(());
+        }
+        init_db()
+    }
+}
+
+/// Initialize the SQLite database, WAL mode, tables, and indexes once
 pub fn init_db() -> Result<()> {
-    with_db(|conn| {
+    #[cfg(not(test))]
+    if DB_INITIALIZED.get().is_some() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    {
+        let tid = std::thread::current().id();
+        if TEST_INIT_THREADS.lock().contains(&tid) {
+            return Ok(());
+        }
+    }
+
+    let res = with_db(|conn| {
+        if let Err(e) = conn.pragma_update(None, "journal_mode", "WAL") {
+            log::warn!("Failed to set SQLite journal mode to WAL: {}", e);
+        }
+
         conn.execute(
             "CREATE TABLE IF NOT EXISTS images (
                 path TEXT PRIMARY KEY,
@@ -131,7 +175,7 @@ pub fn init_db() -> Result<()> {
                 is_video INTEGER NOT NULL,
                 is_raw INTEGER NOT NULL,
                 modified_time INTEGER NOT NULL,
-                embedding TEXT
+                embedding BLOB
             )",
             [],
         )?;
@@ -139,7 +183,7 @@ pub fn init_db() -> Result<()> {
             "ALTER TABLE images ADD COLUMN modified_time INTEGER DEFAULT 0",
             [],
         );
-        let _ = conn.execute("ALTER TABLE images ADD COLUMN embedding TEXT", []);
+        let _ = conn.execute("ALTER TABLE images ADD COLUMN embedding BLOB", []);
 
         conn.execute(
             "CREATE TABLE IF NOT EXISTS face_embeddings (
@@ -151,20 +195,130 @@ pub fn init_db() -> Result<()> {
             )",
             [],
         )?;
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_face_embeddings_path ON face_embeddings(path)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_images_gps ON images(gps_latitude, gps_longitude) WHERE gps_latitude IS NOT NULL AND gps_longitude IS NOT NULL",
+            [],
+        )?;
         Ok(())
+    });
+
+    if res.is_ok() {
+        #[cfg(not(test))]
+        let _ = DB_INITIALIZED.set(());
+        #[cfg(test)]
+        {
+            TEST_INIT_THREADS.lock().insert(std::thread::current().id());
+        }
+    }
+
+    res
+}
+
+fn encode_embedding_bytes(embedding: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(embedding.len() * 4);
+    for &val in embedding {
+        bytes.extend_from_slice(&val.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_embedding_value(val: ValueRef<'_>) -> Option<Vec<f32>> {
+    match val {
+        ValueRef::Blob(bytes) => {
+            if bytes.len() < 4 {
+                return None;
+            }
+            let vec: Vec<f32> = bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            if vec.is_empty() {
+                None
+            } else {
+                Some(vec)
+            }
+        }
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<f32>>(s).ok())
+            .filter(|v| !v.is_empty()),
+        _ => None,
+    }
+}
+
+fn row_to_image_info(row: &rusqlite::Row<'_>) -> Result<ImageInfo> {
+    let path_str: String = row.get(0)?;
+    let filename: String = row.get(1)?;
+    let thumbnail: String = row.get(2)?;
+    let phash: Option<String> = row.get(3)?;
+    let sharpness: f64 = row.get(4)?;
+    let is_best_in_group_int: i32 = row.get(5)?;
+    let group_id: Option<String> = row.get(6)?;
+    let faces_count: u32 = row.get(7)?;
+    let animals_count: u32 = row.get(8)?;
+    let gps_latitude: Option<f64> = row.get(9)?;
+    let gps_longitude: Option<f64> = row.get(10)?;
+    let aspect_ratio: f64 = row.get(11)?;
+    let camera_model: String = row.get(12)?;
+    let date_taken: String = row.get(13)?;
+    let rating: u8 = row.get(14)?;
+    let file_size: u64 = row.get(15)?;
+    let width: u32 = row.get(16)?;
+    let height: u32 = row.get(17)?;
+    let animal_species_str: String = row.get(18)?;
+    let color_label: String = row.get(19)?;
+    let flag_status: String = row.get(20)?;
+    let tags_str: String = row.get(21)?;
+    let is_video_int: i32 = row.get(22)?;
+    let is_raw_int: i32 = row.get(23)?;
+
+    let gps_location = match (gps_latitude, gps_longitude) {
+        (Some(lat), Some(lon)) => Some((lat, lon)),
+        _ => None,
+    };
+
+    let animal_species: Vec<String> = serde_json::from_str(&animal_species_str).unwrap_or_default();
+    let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
+
+    Ok(ImageInfo {
+        path: path_str,
+        filename,
+        thumbnail,
+        phash,
+        sharpness,
+        is_best_in_group: is_best_in_group_int != 0,
+        group_id,
+        faces_count,
+        animals_count,
+        gps_location,
+        aspect_ratio,
+        camera_model,
+        date_taken,
+        rating,
+        file_size,
+        width,
+        height,
+        animal_species,
+        color_label,
+        flag_status,
+        tags,
+        is_video: is_video_int != 0,
+        is_raw: is_raw_int != 0,
     })
 }
 
 /// Store a face embedding in the database
 pub fn save_face_embedding(face: &FaceEmbedding) -> Result<()> {
+    let _ = ensure_db_initialized();
     with_db(|conn| {
         let bbox_json =
             serde_json::to_string(&face.bbox).unwrap_or_else(|_| "[0,0,0,0]".to_string());
-        let embedding_bytes: Vec<u8> = face
-            .embedding
-            .iter()
-            .flat_map(|&f| f.to_le_bytes())
-            .collect();
+        let embedding_bytes = encode_embedding_bytes(&face.embedding);
         conn.execute(
             "INSERT OR REPLACE INTO face_embeddings (face_id, path, embedding, bbox, confidence)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -180,8 +334,38 @@ pub fn save_face_embedding(face: &FaceEmbedding) -> Result<()> {
     })
 }
 
+/// Replace all face embeddings for a given image path inside a single transaction
+pub fn replace_face_embeddings_for_path(path: &str, faces: &[FaceEmbedding]) -> Result<()> {
+    let _ = ensure_db_initialized();
+    with_db(|conn| {
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM face_embeddings WHERE path = ?", params![path])?;
+        if !faces.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO face_embeddings (face_id, path, embedding, bbox, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for face in faces {
+                let bbox_json =
+                    serde_json::to_string(&face.bbox).unwrap_or_else(|_| "[0,0,0,0]".to_string());
+                let embedding_bytes = encode_embedding_bytes(&face.embedding);
+                stmt.execute(params![
+                    face.face_id,
+                    face.path,
+                    embedding_bytes,
+                    bbox_json,
+                    face.confidence
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+
 /// Retrieve all indexed face embeddings
 pub fn get_all_face_embeddings() -> Result<Vec<FaceEmbedding>> {
+    let _ = ensure_db_initialized();
     with_db(|conn| {
         let mut stmt =
             conn.prepare("SELECT face_id, path, embedding, bbox, confidence FROM face_embeddings")?;
@@ -195,7 +379,7 @@ pub fn get_all_face_embeddings() -> Result<Vec<FaceEmbedding>> {
             let bbox: [f32; 4] = serde_json::from_str(&bbox_str).unwrap_or([0.0, 0.0, 0.0, 0.0]);
             let embedding: Vec<f32> = embedding_bytes
                 .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
 
             Ok(FaceEmbedding {
@@ -215,135 +399,126 @@ pub fn get_all_face_embeddings() -> Result<Vec<FaceEmbedding>> {
     })
 }
 
-/// Store a 512-dim embedding for an image path in SQLite
+/// Store a 512-dim embedding for an image path in SQLite as compact binary BLOB
 pub fn save_image_embedding(path: &str, embedding: &[f32]) -> Result<()> {
+    let _ = ensure_db_initialized();
     with_db(|conn| {
-        let serialized = serde_json::to_string(embedding).unwrap_or_else(|_| "[]".to_string());
+        let bytes = encode_embedding_bytes(embedding);
         conn.execute(
             "UPDATE images SET embedding = ? WHERE path = ?",
-            params![serialized, path],
+            params![bytes, path],
         )?;
         Ok(())
     })
 }
 
-/// Retrieve stored embedding for an image path
+/// Batch update AI analysis tags/counts and 512-dim embedding inside one transaction
+pub fn update_ai_analysis_and_embeddings_batch(
+    updates: &[(String, Option<crate::onnx::ImageAnalysisResult>, Vec<f32>)],
+) -> Result<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let _ = ensure_db_initialized();
+    with_db(|conn| {
+        let tx = conn.transaction()?;
+        {
+            let mut select_tags = tx.prepare("SELECT tags FROM images WHERE path = ?")?;
+            let mut update_full = tx.prepare(
+                "UPDATE images
+                 SET faces_count = ?, animals_count = ?, animal_species = ?, tags = ?, embedding = ?
+                 WHERE path = ?",
+            )?;
+            let mut update_emb = tx.prepare("UPDATE images SET embedding = ? WHERE path = ?")?;
+
+            for (path, analysis_opt, embedding) in updates {
+                let emb_bytes = encode_embedding_bytes(embedding);
+                if let Some(analysis) = analysis_opt {
+                    let existing_tags: Vec<String> = select_tags
+                        .query_row(params![path], |r| r.get::<_, String>(0))
+                        .ok()
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default();
+
+                    let mut merged_tags = existing_tags;
+                    for tag in &analysis.tags {
+                        if !merged_tags.contains(tag) {
+                            merged_tags.push(tag.clone());
+                        }
+                    }
+
+                    let species_json = serde_json::to_string(&analysis.animal_species)
+                        .unwrap_or_else(|_| "[]".to_string());
+                    let tags_json =
+                        serde_json::to_string(&merged_tags).unwrap_or_else(|_| "[]".to_string());
+
+                    update_full.execute(params![
+                        analysis.faces_count,
+                        analysis.animals_count,
+                        species_json,
+                        tags_json,
+                        emb_bytes,
+                        path
+                    ])?;
+                } else {
+                    update_emb.execute(params![emb_bytes, path])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Retrieve stored embedding for an image path (supports both BLOB and legacy JSON TEXT)
 pub fn get_image_embedding(path: &str) -> Result<Option<Vec<f32>>> {
+    let _ = ensure_db_initialized();
     with_db(|conn| {
         let mut stmt = conn.prepare("SELECT embedding FROM images WHERE path = ?")?;
         let mut rows = stmt.query(params![path])?;
         if let Some(row) = rows.next()? {
-            let val: Option<String> = row.get(0)?;
-            if let Some(json_str) = val {
-                if let Ok(vec) = serde_json::from_str::<Vec<f32>>(&json_str) {
-                    if !vec.is_empty() {
-                        return Ok(Some(vec));
-                    }
-                }
-            }
+            return Ok(decode_embedding_value(row.get_ref(0)?));
         }
         Ok(None)
     })
 }
 
-/// Perform vector similarity search across all stored images using CLIP query embedding
+/// Perform vector similarity search across indexed images using stored embeddings
 pub fn search_clip_semantic_db(query_vec: &[f32], limit: usize) -> Result<Vec<(ImageInfo, f32)>> {
+    let _ = ensure_db_initialized();
     let images_with_emb = with_db(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT 
+            "SELECT
                 path, filename, thumbnail, phash, sharpness, is_best_in_group, group_id,
                 faces_count, animals_count, gps_latitude, gps_longitude, aspect_ratio,
                 camera_model, date_taken, rating, file_size, width, height,
                 animal_species, color_label, flag_status, tags, is_video, is_raw, embedding
-            FROM images",
+            FROM images
+            WHERE embedding IS NOT NULL AND embedding != '' AND embedding != '[]'",
         )?;
 
         let rows = stmt.query_map([], |row| {
-            let path_str: String = row.get(0)?;
-            let filename: String = row.get(1)?;
-            let thumbnail: String = row.get(2)?;
-            let phash: Option<String> = row.get(3)?;
-            let sharpness: f64 = row.get(4)?;
-            let is_best_in_group_int: i32 = row.get(5)?;
-            let group_id: Option<String> = row.get(6)?;
-            let faces_count: u32 = row.get(7)?;
-            let animals_count: u32 = row.get(8)?;
-            let gps_latitude: Option<f64> = row.get(9)?;
-            let gps_longitude: Option<f64> = row.get(10)?;
-            let aspect_ratio: f64 = row.get(11)?;
-            let camera_model: String = row.get(12)?;
-            let date_taken: String = row.get(13)?;
-            let rating: u8 = row.get(14)?;
-            let file_size: u64 = row.get(15)?;
-            let width: u32 = row.get(16)?;
-            let height: u32 = row.get(17)?;
-            let animal_species_str: String = row.get(18)?;
-            let color_label: String = row.get(19)?;
-            let flag_status: String = row.get(20)?;
-            let tags_str: String = row.get(21)?;
-            let is_video_int: i32 = row.get(22)?;
-            let is_raw_int: i32 = row.get(23)?;
-            let embedding_str: Option<String> = row.get(24)?;
-
-            let gps_location = match (gps_latitude, gps_longitude) {
-                (Some(lat), Some(lon)) => Some((lat, lon)),
-                _ => None,
-            };
-
-            let animal_species: Vec<String> =
-                serde_json::from_str(&animal_species_str).unwrap_or_default();
-            let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
-            let embedding: Option<Vec<f32>> = embedding_str
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Vec<f32>>(s).ok())
-                .filter(|v| !v.is_empty());
-
-            Ok((
-                ImageInfo {
-                    path: path_str,
-                    filename,
-                    thumbnail,
-                    phash,
-                    sharpness,
-                    is_best_in_group: is_best_in_group_int != 0,
-                    group_id,
-                    faces_count,
-                    animals_count,
-                    gps_location,
-                    aspect_ratio,
-                    camera_model,
-                    date_taken,
-                    rating,
-                    file_size,
-                    width,
-                    height,
-                    animal_species,
-                    color_label,
-                    flag_status,
-                    tags,
-                    is_video: is_video_int != 0,
-                    is_raw: is_raw_int != 0,
-                },
-                embedding,
-            ))
+            let info = row_to_image_info(row)?;
+            let embedding = decode_embedding_value(row.get_ref(24)?);
+            Ok((info, embedding))
         })?;
 
         let mut list = Vec::new();
         for item in rows.flatten() {
-            list.push(item);
+            if item.1.is_some() {
+                list.push(item);
+            }
         }
         Ok(list)
     })?;
 
     let mut ranked = Vec::new();
     for (info, emb_opt) in images_with_emb {
-        let img_vec = match emb_opt {
-            Some(v) => v,
-            None => crate::onnx::extract_image_embedding(std::path::Path::new(&info.path)),
-        };
-        let score = crate::onnx::cosine_similarity(query_vec, &img_vec);
-        if score.is_finite() {
-            ranked.push((info, score));
+        if let Some(img_vec) = emb_opt {
+            let score = crate::onnx::cosine_similarity(query_vec, &img_vec);
+            if score.is_finite() {
+                ranked.push((info, score));
+            }
         }
     }
 
@@ -355,8 +530,23 @@ pub fn search_clip_semantic_db(query_vec: &[f32], limit: usize) -> Result<Vec<(I
     Ok(ranked)
 }
 
-/// Retrieve all cached images for a given folder path
+fn escape_like_pattern(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Retrieve all cached image mtimes for a given folder path (safe escaped LIKE prefix)
 pub fn get_folder_mtimes(folder: &str) -> Result<HashMap<String, u64>> {
+    let _ = ensure_db_initialized();
     with_db(|conn| {
         let folder_prefix = if folder.ends_with('/') || folder.ends_with('\\') {
             folder.to_string()
@@ -366,13 +556,15 @@ pub fn get_folder_mtimes(folder: &str) -> Result<HashMap<String, u64>> {
             format!("{}/", folder)
         };
 
-        let mut stmt = conn.prepare("SELECT path, modified_time FROM images WHERE path LIKE ?")?;
-        let query_param = format!("{}%", folder_prefix);
+        let mut stmt = conn.prepare(
+            "SELECT path, COALESCE(modified_time, 0) FROM images WHERE path LIKE ? ESCAPE '\\'",
+        )?;
+        let query_param = format!("{}%", escape_like_pattern(&folder_prefix));
 
         let rows = stmt.query_map(params![query_param], |row| {
             let path_str: String = row.get(0)?;
-            let modified_time: u64 = row.get(1)?;
-            Ok((path_str, modified_time))
+            let modified_time: i64 = row.get(1)?;
+            Ok((path_str, modified_time.max(0) as u64))
         })?;
 
         let mut cache = HashMap::new();
@@ -383,90 +575,66 @@ pub fn get_folder_mtimes(folder: &str) -> Result<HashMap<String, u64>> {
     })
 }
 
-pub fn get_images_by_paths(paths: &[String]) -> Result<Vec<ImageInfo>> {
-    let _ = init_db();
+/// Retrieve all images from the database
+pub fn get_all_images() -> Result<Vec<ImageInfo>> {
+    let _ = ensure_db_initialized();
     with_db(|conn| {
+        let query = "SELECT
+            path, filename, thumbnail, phash, sharpness, is_best_in_group, group_id,
+            faces_count, animals_count, gps_latitude, gps_longitude, aspect_ratio,
+            camera_model, date_taken, rating, file_size, width, height,
+            animal_species, color_label, flag_status, tags, is_video, is_raw
+        FROM images";
+
+        let mut stmt = conn.prepare(query)?;
+        let rows = stmt.query_map([], row_to_image_info)?;
+
         let mut results = Vec::new();
-        if paths.is_empty() {
-            let query = "SELECT 
-                path, filename, thumbnail, phash, sharpness, is_best_in_group, group_id,
-                faces_count, animals_count, gps_latitude, gps_longitude, aspect_ratio,
-                camera_model, date_taken, rating, file_size, width, height,
-                animal_species, color_label, flag_status, tags, is_video, is_raw
-            FROM images";
-
-            let mut stmt = conn.prepare(query)?;
-            let rows = stmt.query_map([], |row| {
-                let path_str: String = row.get(0)?;
-                let filename: String = row.get(1)?;
-                let thumbnail: String = row.get(2)?;
-                let phash: Option<String> = row.get(3)?;
-                let sharpness: f64 = row.get(4)?;
-                let is_best_in_group_int: i32 = row.get(5)?;
-                let group_id: Option<String> = row.get(6)?;
-                let faces_count: u32 = row.get(7)?;
-                let animals_count: u32 = row.get(8)?;
-                let gps_latitude: Option<f64> = row.get(9)?;
-                let gps_longitude: Option<f64> = row.get(10)?;
-                let aspect_ratio: f64 = row.get(11)?;
-                let camera_model: String = row.get(12)?;
-                let date_taken: String = row.get(13)?;
-                let rating: u8 = row.get(14)?;
-                let file_size: u64 = row.get(15)?;
-                let width: u32 = row.get(16)?;
-                let height: u32 = row.get(17)?;
-                let animal_species_str: String = row.get(18)?;
-                let color_label: String = row.get(19)?;
-                let flag_status: String = row.get(20)?;
-                let tags_str: String = row.get(21)?;
-                let is_video_int: i32 = row.get(22)?;
-                let is_raw_int: i32 = row.get(23)?;
-
-                let gps_location = match (gps_latitude, gps_longitude) {
-                    (Some(lat), Some(lon)) => Some((lat, lon)),
-                    _ => None,
-                };
-
-                let animal_species: Vec<String> =
-                    serde_json::from_str(&animal_species_str).unwrap_or_default();
-                let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
-
-                Ok(ImageInfo {
-                    path: path_str,
-                    filename,
-                    thumbnail,
-                    phash,
-                    sharpness,
-                    is_best_in_group: is_best_in_group_int != 0,
-                    group_id,
-                    faces_count,
-                    animals_count,
-                    gps_location,
-                    aspect_ratio,
-                    camera_model,
-                    date_taken,
-                    rating,
-                    file_size,
-                    width,
-                    height,
-                    animal_species,
-                    color_label,
-                    flag_status,
-                    tags,
-                    is_video: is_video_int != 0,
-                    is_raw: is_raw_int != 0,
-                })
-            })?;
-
-            for info in rows.flatten() {
-                results.push(info);
-            }
-            return Ok(results);
+        for info in rows.flatten() {
+            results.push(info);
         }
+        Ok(results)
+    })
+}
+
+/// Retrieve only geotagged image rows needed for map clustering
+pub fn get_geotagged_images() -> Result<Vec<(String, String, f64, f64, String, u8)>> {
+    let _ = ensure_db_initialized();
+    with_db(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT path, filename, gps_latitude, gps_longitude, thumbnail, rating
+             FROM images
+             WHERE gps_latitude IS NOT NULL AND gps_longitude IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, u8>(5)?,
+            ))
+        })?;
+        let mut results = Vec::new();
+        for item in rows.flatten() {
+            results.push(item);
+        }
+        Ok(results)
+    })
+}
+
+pub fn get_images_by_paths(paths: &[String]) -> Result<Vec<ImageInfo>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _ = ensure_db_initialized();
+    with_db(|conn| {
+        let mut results = Vec::with_capacity(paths.len());
         for chunk in paths.chunks(500) {
-            let placeholders: Vec<String> = (0..chunk.len()).map(|_| "?".to_string()).collect();
+            let placeholders: Vec<&str> = vec!["?"; chunk.len()];
             let query = format!(
-                "SELECT 
+                "SELECT
                 path, filename, thumbnail, phash, sharpness, is_best_in_group, group_id,
                 faces_count, animals_count, gps_latitude, gps_longitude, aspect_ratio,
                 camera_model, date_taken, rating, file_size, width, height,
@@ -476,72 +644,10 @@ pub fn get_images_by_paths(paths: &[String]) -> Result<Vec<ImageInfo>> {
             );
 
             let mut stmt = conn.prepare(&query)?;
-
             let params: Vec<&dyn rusqlite::ToSql> =
                 chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
 
-            let rows = stmt.query_map(&params[..], |row| {
-                let path_str: String = row.get(0)?;
-                let filename: String = row.get(1)?;
-                let thumbnail: String = row.get(2)?;
-                let phash: Option<String> = row.get(3)?;
-                let sharpness: f64 = row.get(4)?;
-                let is_best_in_group_int: i32 = row.get(5)?;
-                let group_id: Option<String> = row.get(6)?;
-                let faces_count: u32 = row.get(7)?;
-                let animals_count: u32 = row.get(8)?;
-                let gps_latitude: Option<f64> = row.get(9)?;
-                let gps_longitude: Option<f64> = row.get(10)?;
-                let aspect_ratio: f64 = row.get(11)?;
-                let camera_model: String = row.get(12)?;
-                let date_taken: String = row.get(13)?;
-                let rating: u8 = row.get(14)?;
-                let file_size: u64 = row.get(15)?;
-                let width: u32 = row.get(16)?;
-                let height: u32 = row.get(17)?;
-                let animal_species_str: String = row.get(18)?;
-                let color_label: String = row.get(19)?;
-                let flag_status: String = row.get(20)?;
-                let tags_str: String = row.get(21)?;
-                let is_video_int: i32 = row.get(22)?;
-                let is_raw_int: i32 = row.get(23)?;
-
-                let gps_location = match (gps_latitude, gps_longitude) {
-                    (Some(lat), Some(lon)) => Some((lat, lon)),
-                    _ => None,
-                };
-
-                let animal_species: Vec<String> =
-                    serde_json::from_str(&animal_species_str).unwrap_or_default();
-                let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
-
-                Ok(ImageInfo {
-                    path: path_str,
-                    filename,
-                    thumbnail,
-                    phash,
-                    sharpness,
-                    is_best_in_group: is_best_in_group_int != 0,
-                    group_id,
-                    faces_count,
-                    animals_count,
-                    gps_location,
-                    aspect_ratio,
-                    camera_model,
-                    date_taken,
-                    rating,
-                    file_size,
-                    width,
-                    height,
-                    animal_species,
-                    color_label,
-                    flag_status,
-                    tags,
-                    is_video: is_video_int != 0,
-                    is_raw: is_raw_int != 0,
-                })
-            })?;
-
+            let rows = stmt.query_map(&params[..], row_to_image_info)?;
             for info in rows.flatten() {
                 results.push(info);
             }
@@ -551,23 +657,48 @@ pub fn get_images_by_paths(paths: &[String]) -> Result<Vec<ImageInfo>> {
     })
 }
 
-/// Batch insert/replace images inside a transaction
+/// Batch upsert images inside a transaction without wiping stored embeddings
 pub fn save_images_batch(images: &[(&ImageInfo, u64)]) -> Result<()> {
     if images.is_empty() {
         return Ok(());
     }
-    let _ = init_db();
+    let _ = ensure_db_initialized();
     with_db(|conn| {
         let tx = conn.transaction()?;
 
         {
             let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO images (
+                "INSERT INTO images (
                     path, filename, thumbnail, phash, sharpness, is_best_in_group, group_id,
                     faces_count, animals_count, gps_latitude, gps_longitude, aspect_ratio,
                     camera_model, date_taken, rating, file_size, width, height,
                     animal_species, color_label, flag_status, tags, is_video, is_raw, modified_time
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    filename = excluded.filename,
+                    thumbnail = excluded.thumbnail,
+                    phash = COALESCE(excluded.phash, images.phash),
+                    sharpness = CASE WHEN excluded.sharpness != 0.0 THEN excluded.sharpness ELSE images.sharpness END,
+                    is_best_in_group = excluded.is_best_in_group,
+                    group_id = COALESCE(excluded.group_id, images.group_id),
+                    faces_count = CASE WHEN excluded.faces_count > 0 THEN excluded.faces_count ELSE images.faces_count END,
+                    animals_count = CASE WHEN excluded.animals_count > 0 THEN excluded.animals_count ELSE images.animals_count END,
+                    gps_latitude = excluded.gps_latitude,
+                    gps_longitude = excluded.gps_longitude,
+                    aspect_ratio = excluded.aspect_ratio,
+                    camera_model = excluded.camera_model,
+                    date_taken = excluded.date_taken,
+                    rating = excluded.rating,
+                    file_size = excluded.file_size,
+                    width = excluded.width,
+                    height = excluded.height,
+                    animal_species = CASE WHEN excluded.animal_species != '[]' THEN excluded.animal_species ELSE images.animal_species END,
+                    color_label = excluded.color_label,
+                    flag_status = excluded.flag_status,
+                    tags = excluded.tags,
+                    is_video = excluded.is_video,
+                    is_raw = excluded.is_raw,
+                    modified_time = excluded.modified_time",
             )?;
 
             for (info, mtime) in images {
@@ -603,7 +734,7 @@ pub fn save_images_batch(images: &[(&ImageInfo, u64)]) -> Result<()> {
                     tags_str,
                     if info.is_video { 1 } else { 0 },
                     if info.is_raw { 1 } else { 0 },
-                    mtime
+                    *mtime as i64
                 ])?;
             }
         }
@@ -613,18 +744,62 @@ pub fn save_images_batch(images: &[(&ImageInfo, u64)]) -> Result<()> {
     })
 }
 
-/// Batch delete images inside a transaction
+/// Update user metadata fields in SQLite when XMP sidecar changes
+pub fn update_image_metadata_fields(
+    path: &str,
+    rating: u8,
+    color_label: &str,
+    flag_status: &str,
+    tags: &[String],
+    modified_time: u64,
+) -> Result<()> {
+    let _ = ensure_db_initialized();
+    with_db(|conn| {
+        let tags_str = serde_json::to_string(tags).unwrap_or_else(|_| "[]".to_string());
+        conn.execute(
+            "UPDATE images
+             SET rating = ?, color_label = ?, flag_status = ?, tags = ?, modified_time = MAX(modified_time, ?)
+             WHERE path = ?",
+            params![rating, color_label, flag_status, tags_str, modified_time as i64, path],
+        )?;
+        Ok(())
+    })
+}
+
+/// Rename/move image path in SQLite (images + face_embeddings)
+pub fn rename_image_path(old_path: &str, new_path: &str, new_filename: &str) -> Result<()> {
+    let _ = ensure_db_initialized();
+    with_db(|conn| {
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM images WHERE path = ? AND ? != ?", params![new_path, old_path, new_path])?;
+        tx.execute(
+            "UPDATE images SET path = ?, filename = ? WHERE path = ?",
+            params![new_path, new_filename, old_path],
+        )?;
+        tx.execute(
+            "UPDATE face_embeddings SET path = ? WHERE path = ?",
+            params![new_path, old_path],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Batch delete images and associated face embeddings inside a transaction
 pub fn delete_images_batch(paths: &[String]) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
+    let _ = ensure_db_initialized();
     with_db(|conn| {
         let tx = conn.transaction()?;
 
         {
-            let mut stmt = tx.prepare("DELETE FROM images WHERE path = ?")?;
+            let mut stmt_img = tx.prepare("DELETE FROM images WHERE path = ?")?;
+            let mut stmt_face = tx.prepare("DELETE FROM face_embeddings WHERE path = ?")?;
             for p in paths {
-                stmt.execute(params![p])?;
+                stmt_img.execute(params![p])?;
+                stmt_face.execute(params![p])?;
             }
         }
 
@@ -701,5 +876,32 @@ mod tests {
 
         let cache_after = get_folder_mtimes(folder).unwrap();
         assert!(!cache_after.contains_key("C:/test_folder/img1.jpg"));
+    }
+
+    #[test]
+    fn test_empty_paths_returns_empty_and_upsert_preserves_embedding() {
+        let _ = init_db();
+        let info = ImageInfo::new("C:/my_photos/a.jpg");
+        save_images_batch(&[(&info, 100)]).unwrap();
+
+        let emb = vec![0.25f32; crate::onnx::EMBEDDING_DIM];
+        save_image_embedding(&info.path, &emb).unwrap();
+
+        // Empty slice must return empty vec (never dump whole table)
+        assert!(get_images_by_paths(&[]).unwrap().is_empty());
+
+        // Re-saving via save_images_batch must preserve stored embedding
+        save_images_batch(&[(&info, 200)]).unwrap();
+        let fetched = get_image_embedding(&info.path).unwrap();
+        assert_eq!(fetched.as_ref().map(|v| v.len()), Some(crate::onnx::EMBEDDING_DIM));
+
+        // LIKE wildcard '_' in folder name must not match 'myXphotos'
+        let other = ImageInfo::new("C:/myXphotos/b.jpg");
+        save_images_batch(&[(&other, 100)]).unwrap();
+        let mtimes = get_folder_mtimes("C:/my_photos").unwrap();
+        assert!(mtimes.contains_key("C:/my_photos/a.jpg"));
+        assert!(!mtimes.contains_key("C:/myXphotos/b.jpg"));
+
+        let _ = delete_images_batch(&[info.path, other.path]);
     }
 }

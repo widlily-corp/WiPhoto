@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 #[derive(Debug)]
@@ -16,10 +16,51 @@ impl JpegStreamInfo {
     }
 }
 
+/// Fast path: try EXIF JPEGInterchangeFormat offset/length first without reading whole RAW file,
+/// then fall back to scanning embedded JPEG streams.
+pub fn extract_embedded_jpeg_fast(path: &Path) -> Option<Vec<u8>> {
+    if let Ok(file) = File::open(path) {
+        let mut bufreader = BufReader::new(file);
+        let exif_reader = exif::Reader::new();
+        if let Ok(exif_data) = exif_reader.read_from_container(&mut bufreader) {
+            if let (Some(thumb_offset), Some(thumb_length)) = (
+                exif_data.get_field(exif::Tag::JPEGInterchangeFormat, exif::In::THUMBNAIL),
+                exif_data.get_field(exif::Tag::JPEGInterchangeFormatLength, exif::In::THUMBNAIL),
+            ) {
+                if let (Some(offset), Some(length)) = (
+                    thumb_offset.value.get_uint(0),
+                    thumb_length.value.get_uint(0),
+                ) {
+                    if (128..=64 * 1024 * 1024).contains(&length) {
+                        let mut file2 = bufreader.into_inner();
+                        if file2.seek(SeekFrom::Start(offset as u64)).is_ok() {
+                            let mut buf = vec![0u8; length as usize];
+                            if file2.read_exact(&mut buf).is_ok()
+                                && buf.len() >= 3
+                                && buf[0] == 0xFF
+                                && buf[1] == 0xD8
+                            {
+                                return Some(buf);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    extract_embedded_jpeg(path)
+}
+
 /// Extract the largest embedded JPEG stream from a RAW file (ARW, CR2, NEF, DNG, etc.)
 pub fn extract_embedded_jpeg(path: &Path) -> Option<Vec<u8>> {
     let mut file = File::open(path).ok()?;
-    let mut data = Vec::new();
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    // Guard against absurdly huge non-RAW files (> 512 MB)
+    if !(4..=512 * 1024 * 1024).contains(&file_len) && file_len != 0 {
+        return None;
+    }
+
+    let mut data = Vec::with_capacity(file_len as usize);
     file.read_to_end(&mut data).ok()?;
 
     if data.len() < 4 {
@@ -48,7 +89,11 @@ fn scan_all_jpeg_streams(data: &[u8]) -> Vec<JpegStreamInfo> {
     let mut idx = 0;
 
     while idx + 3 < data.len() {
-        if data[idx] == 0xFF && data[idx + 1] == 0xD8 && data[idx + 2] == 0xFF {
+        let Some(rel) = memchr::memchr(0xFF, &data[idx..data.len() - 3]) else {
+            break;
+        };
+        idx += rel;
+        if data[idx + 1] == 0xD8 && data[idx + 2] == 0xFF {
             if let Some(info) = parse_jpeg_stream(data, idx) {
                 if info.length >= 1024 {
                     idx += info.length;
@@ -148,35 +193,48 @@ fn parse_jpeg_stream(data: &[u8], start_idx: usize) -> Option<JpegStreamInfo> {
 }
 
 fn fallback_scan_raw(data: &[u8]) -> Option<Vec<u8>> {
-    let mut best_start = None;
-    let mut best_len = 0;
-
-    for i in 0..data.len().saturating_sub(4) {
-        if data[i] == 0xFF && data[i + 1] == 0xD8 && data[i + 2] == 0xFF {
-            let mut j = i + 3;
-            let mut last_eoi = None;
-            while j + 1 < data.len() {
-                if data[j] == 0xFF && data[j + 1] == 0xD9 {
-                    last_eoi = Some(j + 2);
-                }
-                j += 1;
-            }
-            if let Some(end) = last_eoi {
-                let len = end - i;
-                if len > best_len {
-                    best_start = Some(i);
-                    best_len = len;
-                }
-            }
-        }
+    if data.len() < 5 {
+        return None;
     }
 
-    if let Some(start) = best_start {
-        if best_len >= 100 {
-            return Some(data[start..start + best_len].to_vec());
+    // Find first SOI (0xFF 0xD8 0xFF) in O(N) using memchr
+    let mut pos = 0;
+    let mut first_soi = None;
+    while pos + 3 < data.len() {
+        let Some(rel) = memchr::memchr(0xFF, &data[pos..data.len() - 3]) else {
+            break;
+        };
+        let idx = pos + rel;
+        if data[idx + 1] == 0xD8 && data[idx + 2] == 0xFF {
+            first_soi = Some(idx);
+            break;
         }
+        pos = idx + 1;
     }
-    None
+
+    let start = first_soi?;
+
+    // Find last EOI (0xFF 0xD9) after start in O(N) using reverse memchr
+    let mut end_pos = data.len();
+    let mut last_eoi = None;
+    while end_pos > start + 4 {
+        let Some(rel) = memchr::memrchr(0xFF, &data[start + 3..end_pos - 1]) else {
+            break;
+        };
+        let idx = start + 3 + rel;
+        if data[idx + 1] == 0xD9 {
+            last_eoi = Some(idx + 2);
+            break;
+        }
+        end_pos = idx + 1;
+    }
+
+    let end = last_eoi?;
+    if end.saturating_sub(start) >= 100 {
+        Some(data[start..end].to_vec())
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

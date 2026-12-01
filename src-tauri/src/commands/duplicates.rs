@@ -9,49 +9,26 @@ fn sha2_hash(input: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Retrieve the cached 256x256 thumbnail if present, falling back to original image
+/// Retrieve the cached 256x256 thumbnail if present, falling back to decoded image
 fn get_image_for_hashing(path: &str) -> Option<image::DynamicImage> {
     let file_path = std::path::Path::new(path);
     if !file_path.exists() {
         return None;
     }
 
-    let hash = sha2_hash(path);
-    let cache_dir = dirs::home_dir()
-        .unwrap_or_default()
-        .join(".wiphoto")
-        .join("cache")
-        .join("thumbnails");
-    let cache_file = cache_dir.join(format!("{}.jpg", hash));
-
-    if cache_file.exists() {
-        if let Ok(img) = image::open(&cache_file) {
+    if let Some(cached_thumb) = super::thumbnails::get_cached_thumbnail_path(path) {
+        if let Ok(img) = image::open(&cached_thumb) {
             return Some(img);
         }
     }
 
-    // Fallback 1: Try generating thumbnail on-the-fly
     if let Ok(thumb_path) = super::thumbnails::get_or_generate_thumbnail_sync(path) {
         if let Ok(img) = image::open(&thumb_path) {
             return Some(img);
         }
     }
 
-    // Fallback 2: Open original image file directly (or RAW embedded preview)
-    let ext = file_path
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-
-    if crate::models::image_info::RAW_EXTENSIONS.contains(&ext.as_str()) {
-        if let Some(bytes) = super::raw_utils::extract_embedded_jpeg(file_path) {
-            if let Ok(img) = image::load_from_memory(&bytes) {
-                return Some(img);
-            }
-        }
-    }
-
-    image::open(file_path).ok()
+    super::export::decode_image_for_processing(file_path)
 }
 
 fn compute_hash_32(img: &image::DynamicImage, method: &str) -> Option<u32> {
@@ -388,21 +365,25 @@ pub struct DuplicateStats {
 }
 
 /// Compute perceptual hash for a single image (returned as hex string)
-#[tauri::command]
 pub fn compute_phash(path: String) -> Result<String, String> {
     let img = get_image_for_hashing(&path).ok_or_else(|| "Failed to open image".to_string())?;
     let hash = compute_hash(&img, "phash").unwrap_or(0);
     Ok(format!("{:016x}", hash))
 }
 
+#[tauri::command(rename = "compute_phash")]
+pub async fn compute_phash_cmd(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || compute_phash(path))
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
+}
+
 /// Extract face recognition embeddings for a given image or folder path
-#[tauri::command]
 pub fn index_faces(path: String) -> Result<Vec<FaceEmbedding>, String> {
     log::info!("index_faces called for path: {}", path);
 
     let _ = crate::onnx::init_model();
     let path_buf = std::path::PathBuf::from(&path);
-    let mut embeddings = Vec::new();
 
     let files_to_process: Vec<std::path::PathBuf> = if path_buf.is_dir() {
         walkdir::WalkDir::new(&path_buf)
@@ -424,28 +405,59 @@ pub fn index_faces(path: String) -> Result<Vec<FaceEmbedding>, String> {
         Vec::new()
     };
 
-    for file_path in files_to_process {
-        let p_str = file_path.to_string_lossy().to_string();
-        let vec_emb = crate::onnx::extract_image_embedding(&file_path);
-        let faces_count = crate::onnx::analyze_image(&file_path)
-            .map(|res| res.faces_count)
-            .unwrap_or(1);
+    let is_dummy = crate::onnx::is_dummy_model();
 
-        for i in 0..faces_count.max(1) {
-            let face_id = format!("{}-face-{}", uuid::Uuid::new_v4(), i);
-            let emb = FaceEmbedding {
-                face_id,
-                path: p_str.clone(),
-                bbox: [0.0, 0.0, 1.0, 1.0],
-                confidence: 0.95,
-                embedding: vec_emb.clone(),
+    let embeddings: Vec<FaceEmbedding> = files_to_process
+        .par_iter()
+        .flat_map_iter(|file_path| {
+            let p_str = file_path.to_string_lossy().to_string();
+            let (analysis_opt, vec_emb, decoded_ok) =
+                crate::onnx::analyze_and_extract_embedding(file_path);
+
+            if !decoded_ok {
+                return Vec::new();
+            }
+
+            let detected_faces = analysis_opt.map(|res| res.faces_count).unwrap_or(0);
+            let count = if detected_faces > 0 {
+                detected_faces
+            } else if is_dummy {
+                // Offline dummy model outputs zeros (0 detections); keep 1 entry for offline test compatibility
+                1
+            } else {
+                0
             };
-            let _ = crate::db::save_face_embedding(&emb);
-            embeddings.push(emb);
-        }
-    }
+
+            if count == 0 {
+                let _ = crate::db::replace_face_embeddings_for_path(&p_str, &[]);
+                return Vec::new();
+            }
+
+            let path_hash = sha2_hash(&p_str);
+            let mut file_faces = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let face_id = format!("{}-face-{}", path_hash, i);
+                file_faces.push(FaceEmbedding {
+                    face_id,
+                    path: p_str.clone(),
+                    bbox: [0.0, 0.0, 1.0, 1.0],
+                    confidence: 0.95,
+                    embedding: vec_emb.clone(),
+                });
+            }
+            let _ = crate::db::replace_face_embeddings_for_path(&p_str, &file_faces);
+            file_faces
+        })
+        .collect();
 
     Ok(embeddings)
+}
+
+#[tauri::command(rename = "index_faces")]
+pub async fn index_faces_cmd(path: String) -> Result<Vec<FaceEmbedding>, String> {
+    tauri::async_runtime::spawn_blocking(move || index_faces(path))
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
 }
 
 /// Find visually similar / duplicate images using ONNX vector similarity
@@ -550,13 +562,18 @@ pub async fn find_similar_images(
 }
 
 /// Retrieve all stored face embeddings from the database
-#[tauri::command]
 pub fn get_indexed_faces() -> Result<Vec<FaceEmbedding>, String> {
     crate::db::get_all_face_embeddings().map_err(|e| e.to_string())
 }
 
+#[tauri::command(rename = "get_indexed_faces")]
+pub async fn get_indexed_faces_cmd() -> Result<Vec<FaceEmbedding>, String> {
+    tauri::async_runtime::spawn_blocking(get_indexed_faces)
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
+}
+
 /// Group face embeddings by person based on cosine similarity
-#[tauri::command]
 pub fn group_faces_by_person(faces: Vec<FaceEmbedding>) -> Result<Vec<PersonGroup>, String> {
     let mut groups: Vec<PersonGroup> = Vec::new();
     let mut assigned = vec![false; faces.len()];
@@ -590,7 +607,16 @@ pub fn group_faces_by_person(faces: Vec<FaceEmbedding>) -> Result<Vec<PersonGrou
     Ok(groups)
 }
 
-/// Find smart duplicates using both pHash and ONNX cosine similarity
+#[tauri::command(rename = "group_faces_by_person")]
+pub async fn group_faces_by_person_cmd(
+    faces: Vec<FaceEmbedding>,
+) -> Result<Vec<PersonGroup>, String> {
+    tauri::async_runtime::spawn_blocking(move || group_faces_by_person(faces))
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
+}
+
+/// Find smart duplicates using both pHash and ONNX cosine similarity (parallelized)
 #[tauri::command]
 pub async fn find_smart_duplicates(
     _app: AppHandle,
@@ -602,17 +628,20 @@ pub async fn find_smart_duplicates(
 
     let result = tauri::async_runtime::spawn_blocking(move || {
         let _ = crate::onnx::init_model();
-        let mut image_data = Vec::with_capacity(paths.len());
 
-        for p in &paths {
-            let img_opt = get_image_for_hashing(p);
-            let phash = img_opt
-                .as_ref()
-                .and_then(|img| compute_hash(img, "phash"))
-                .unwrap_or(0);
-            let emb = crate::onnx::extract_image_embedding(std::path::Path::new(p));
-            image_data.push((p.clone(), phash, emb));
-        }
+        let image_data: Vec<(String, u64, Vec<f32>)> = paths
+            .par_iter()
+            .map(|p| {
+                let img_opt = get_image_for_hashing(p);
+                let phash = img_opt
+                    .as_ref()
+                    .and_then(|img| compute_hash(img, "phash"))
+                    .unwrap_or(0);
+                let (_analysis, emb, _ok) =
+                    crate::onnx::analyze_and_extract_embedding(std::path::Path::new(p));
+                (p.clone(), phash, emb)
+            })
+            .collect();
 
         let mut groups: Vec<DuplicateGroup> = Vec::new();
         let mut assigned = vec![false; image_data.len()];

@@ -21,18 +21,31 @@ pub fn load_settings() -> AppSettings {
     AppSettings::default()
 }
 
-/// Save settings to disk
-#[tauri::command]
+/// Save settings to disk atomically
 pub fn save_settings(settings: AppSettings) -> Result<(), String> {
     let path = settings_path();
     let content =
         serde_json::to_string_pretty(&settings).map_err(|e| format!("Serialize error: {}", e))?;
-    fs::write(&path, content).map_err(|e| format!("Write error: {}", e))?;
+    let tmp_path = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    fs::write(&tmp_path, content).map_err(|e| format!("Write error: {}", e))?;
+    if let Err(e) = super::export::atomic_replace_file(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Atomic replace error: {}", e));
+    }
 
     // Ensure cache directory exists
-    let _ = fs::create_dir_all(&settings.thumbnail_cache_path);
+    if !settings.thumbnail_cache_path.trim().is_empty() {
+        let _ = fs::create_dir_all(&settings.thumbnail_cache_path);
+    }
 
     Ok(())
+}
+
+#[tauri::command(rename = "save_settings")]
+pub async fn save_settings_cmd(settings: AppSettings) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || save_settings(settings))
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
 }
 
 /// Get app version

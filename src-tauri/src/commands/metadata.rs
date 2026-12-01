@@ -119,7 +119,7 @@ pub fn read_exif(path: String) -> Result<Vec<ExifEntry>, String> {
 
         use crate::models::image_info::RAW_EXTENSIONS;
         if RAW_EXTENSIONS.contains(&ext.as_str()) {
-            if let Some(bytes) = super::raw_utils::extract_embedded_jpeg(file_path) {
+            if let Some(bytes) = super::raw_utils::extract_embedded_jpeg_fast(file_path) {
                 let cursor = std::io::Cursor::new(bytes);
                 if let Ok(reader) = image::ImageReader::new(cursor).with_guessed_format() {
                     if let Ok(dims) = reader.into_dimensions() {
@@ -127,11 +127,9 @@ pub fn read_exif(path: String) -> Result<Vec<ExifEntry>, String> {
                     }
                 }
             }
-        } else {
-            if let Ok(reader) = image::ImageReader::open(file_path) {
-                if let Ok(dims) = reader.into_dimensions() {
-                    dimensions = Some(dims);
-                }
+        } else if let Ok(reader) = image::ImageReader::open(file_path) {
+            if let Ok(dims) = reader.into_dimensions() {
+                dimensions = Some(dims);
             }
         }
 
@@ -150,6 +148,13 @@ pub fn read_exif(path: String) -> Result<Vec<ExifEntry>, String> {
     Ok(entries)
 }
 
+#[tauri::command(rename = "read_exif")]
+pub async fn read_exif_cmd(path: String) -> Result<Vec<ExifEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_exif(path))
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
+}
+
 fn format_file_size(size: u64) -> String {
     const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
     let mut s = size as f64;
@@ -162,8 +167,7 @@ fn format_file_size(size: u64) -> String {
     format!("{:.1} PB", s)
 }
 
-/// Update photo metadata (rating, color label, flag status, tags) and sync to XMP sidecar
-#[tauri::command]
+/// Update photo metadata (rating, color label, flag status, tags) and sync to XMP sidecar & SQLite
 pub fn update_photo_metadata(
     path: String,
     rating: Option<u8>,
@@ -197,13 +201,40 @@ pub fn update_photo_metadata(
     }
 
     crate::commands::xmp::write_xmp_sidecar(
-        path,
+        path.clone(),
         current_rating,
-        current_label,
-        current_flag,
-        current_tags,
+        current_label.clone(),
+        current_flag.clone(),
+        current_tags.clone(),
         None,
-    )
+    )?;
+
+    let mtime = super::scanner::get_effective_modified_time(Path::new(&path));
+    let _ = crate::db::update_image_metadata_fields(
+        &path,
+        current_rating,
+        &current_label,
+        &current_flag,
+        &current_tags,
+        mtime,
+    );
+
+    Ok(())
+}
+
+#[tauri::command(rename = "update_photo_metadata")]
+pub async fn update_photo_metadata_cmd(
+    path: String,
+    rating: Option<u8>,
+    color_label: Option<String>,
+    flag_status: Option<String>,
+    tags: Option<Vec<String>>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        update_photo_metadata(path, rating, color_label, flag_status, tags)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 use serde::{Deserialize, Serialize};
@@ -220,29 +251,31 @@ pub struct GeoPhoto {
     pub rating: u8,
 }
 
-/// Retrieve all geotagged photos from database
-#[tauri::command]
+/// Retrieve all geotagged photos from database (indexed SQL filter)
 pub fn get_geotagged_photos() -> Result<Vec<GeoPhoto>, String> {
-    let images = crate::db::get_images_by_paths(&[]).map_err(|e| e.to_string())?;
-    let geo_photos = images
+    let rows = crate::db::get_geotagged_images().map_err(|e| e.to_string())?;
+    let geo_photos = rows
         .into_iter()
-        .filter_map(|img| {
-            if let Some((lat, lon)) = img.gps_location {
-                Some(GeoPhoto {
-                    id: img.path.clone(),
-                    path: img.path,
-                    filename: img.filename,
-                    latitude: lat,
-                    longitude: lon,
-                    thumbnail: img.thumbnail,
-                    rating: img.rating,
-                })
-            } else {
-                None
-            }
-        })
+        .map(
+            |(path, filename, latitude, longitude, thumbnail, rating)| GeoPhoto {
+                id: path.clone(),
+                path,
+                filename,
+                latitude,
+                longitude,
+                thumbnail,
+                rating,
+            },
+        )
         .collect();
     Ok(geo_photos)
+}
+
+#[tauri::command(rename = "get_geotagged_photos")]
+pub async fn get_geotagged_photos_cmd() -> Result<Vec<GeoPhoto>, String> {
+    tauri::async_runtime::spawn_blocking(get_geotagged_photos)
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[cfg(test)]

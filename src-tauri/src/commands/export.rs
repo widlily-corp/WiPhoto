@@ -2,30 +2,67 @@ use crate::models::image_info::{RAW_EXTENSIONS, VIDEO_EXTENSIONS};
 use ab_glyph::{FontVec, PxScale};
 use image::{DynamicImage, GenericImageView};
 use imageproc::drawing::draw_text_mut;
+use once_cell::sync::OnceCell;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 
-fn load_system_font() -> Option<FontVec> {
-    let font_paths = [
-        "C:\\Windows\\Fonts\\arial.ttf",
-        "C:\\Windows\\Fonts\\segoeui.ttf",
-        "C:\\Windows\\Fonts\\calibri.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-        "/System/Library/Fonts/Cache/Arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    ];
-    for path in &font_paths {
-        if let Ok(bytes) = fs::read(path) {
-            if let Ok(font) = FontVec::try_from_vec(bytes) {
-                return Some(font);
+static SYSTEM_FONT_CACHE: OnceCell<Option<FontVec>> = OnceCell::new();
+
+fn load_system_font() -> Option<&'static FontVec> {
+    SYSTEM_FONT_CACHE
+        .get_or_init(|| {
+            let font_paths = [
+                "C:\\Windows\\Fonts\\arial.ttf",
+                "C:\\Windows\\Fonts\\segoeui.ttf",
+                "C:\\Windows\\Fonts\\calibri.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/System/Library/Fonts/Cache/Arial.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ];
+            for path in &font_paths {
+                if let Ok(bytes) = fs::read(path) {
+                    if let Ok(font) = FontVec::try_from_vec(bytes) {
+                        return Some(font);
+                    }
+                }
             }
-        }
+            None
+        })
+        .as_ref()
+}
+
+/// Apply EXIF Orientation (1..=8) to a decoded DynamicImage if present
+pub fn apply_exif_orientation(img: DynamicImage, path: &Path) -> DynamicImage {
+    let Ok(file) = fs::File::open(path) else {
+        return img;
+    };
+    let mut bufreader = std::io::BufReader::new(file);
+    let Ok(exif_data) = exif::Reader::new().read_from_container(&mut bufreader) else {
+        return img;
+    };
+    let Some(orientation) = exif_data
+        .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+    else {
+        return img;
+    };
+
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
     }
-    None
 }
 
 fn apply_watermark(img: &mut DynamicImage, text: &str) {
@@ -52,7 +89,7 @@ fn apply_watermark(img: &mut DynamicImage, text: &str) {
             x + 2,
             y + 2,
             scale,
-            &font,
+            font,
             text,
         );
 
@@ -63,12 +100,17 @@ fn apply_watermark(img: &mut DynamicImage, text: &str) {
             x,
             y,
             scale,
-            &font,
+            font,
             text,
         );
 
         *img = DynamicImage::ImageRgba8(rgba_img);
     }
+}
+
+#[inline]
+fn f32_sample_to_u8(sample: f32) -> u8 {
+    (sample.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 /// Helper to load JXL images using jxl-oxide crate
@@ -77,32 +119,78 @@ pub fn load_jxl<P: AsRef<Path>>(path: P) -> Option<DynamicImage> {
     let file = fs::File::open(path).ok()?;
     let jxl_img = jxl_oxide::JxlImage::builder().read(file).ok()?;
     let render = jxl_img.render_frame(0).ok()?;
-    let channels = render.color_channels();
-    if channels.is_empty() {
+    let fb = render.image_all_channels();
+    let width = fb.width() as u32;
+    let height = fb.height() as u32;
+    let channels = fb.channels();
+    if width == 0 || height == 0 || channels == 0 {
         return None;
     }
-    let width = channels[0].width() as u32;
-    let height = channels[0].height() as u32;
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let num_channels = channels.len();
 
-    if num_channels >= 3 {
-        let rgb_vec = vec![0u8; (width * height * 3) as usize];
+    let buf = fb.buf();
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    if buf.len() < pixel_count.checked_mul(channels)? {
+        return None;
+    }
+
+    if channels >= 4 {
+        let mut rgba_vec = Vec::with_capacity(pixel_count * 4);
+        for px in buf.chunks_exact(channels).take(pixel_count) {
+            rgba_vec.push(f32_sample_to_u8(px[0]));
+            rgba_vec.push(f32_sample_to_u8(px[1]));
+            rgba_vec.push(f32_sample_to_u8(px[2]));
+            rgba_vec.push(f32_sample_to_u8(px[3]));
+        }
+        image::RgbaImage::from_raw(width, height, rgba_vec).map(DynamicImage::ImageRgba8)
+    } else if channels == 3 {
+        let mut rgb_vec = Vec::with_capacity(pixel_count * 3);
+        for px in buf.chunks_exact(3).take(pixel_count) {
+            rgb_vec.push(f32_sample_to_u8(px[0]));
+            rgb_vec.push(f32_sample_to_u8(px[1]));
+            rgb_vec.push(f32_sample_to_u8(px[2]));
+        }
         image::RgbImage::from_raw(width, height, rgb_vec).map(DynamicImage::ImageRgb8)
+    } else if channels == 2 {
+        let mut la_vec = Vec::with_capacity(pixel_count * 2);
+        for px in buf.chunks_exact(2).take(pixel_count) {
+            la_vec.push(f32_sample_to_u8(px[0]));
+            la_vec.push(f32_sample_to_u8(px[1]));
+        }
+        image::GrayAlphaImage::from_raw(width, height, la_vec).map(DynamicImage::ImageLumaA8)
     } else {
-        let gray_vec = vec![0u8; (width * height) as usize];
+        let mut gray_vec = Vec::with_capacity(pixel_count);
+        for px in buf.chunks_exact(channels).take(pixel_count) {
+            gray_vec.push(f32_sample_to_u8(px[0]));
+        }
         image::GrayImage::from_raw(width, height, gray_vec).map(DynamicImage::ImageLuma8)
     }
 }
 
-/// Helper to strip APP1 (EXIF) segments from a JPEG file
+/// Resilient atomic file replacement helper for Windows (remove/copy fallback)
+pub fn atomic_replace_file(temp_path: &Path, target_path: &Path) -> std::io::Result<()> {
+    if fs::rename(temp_path, target_path).is_ok() {
+        return Ok(());
+    }
+    let _ = fs::remove_file(target_path);
+    if fs::rename(temp_path, target_path).is_ok() {
+        return Ok(());
+    }
+    fs::copy(temp_path, target_path)?;
+    let _ = fs::remove_file(temp_path);
+    Ok(())
+}
+
+/// Helper to strip APP1 (EXIF) segments from a JPEG file atomically
 pub fn strip_exif_from_jpeg_file(path: &Path) -> std::io::Result<()> {
     let data = fs::read(path)?;
     let cleaned = strip_exif_from_jpeg_bytes(&data);
     if cleaned.len() != data.len() {
-        fs::write(path, cleaned)?;
+        let tmp_path = path.with_extension(format!("tmp_{}", uuid::Uuid::new_v4()));
+        fs::write(&tmp_path, cleaned)?;
+        if let Err(e) = atomic_replace_file(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -166,6 +254,128 @@ pub fn strip_exif_from_jpeg_bytes(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Shared image decoder supporting JXL, RAW embedded previews, and EXIF orientation
+pub fn decode_image_for_processing(src_path: &Path) -> Option<DynamicImage> {
+    let ext = src_path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    if ext == "jxl" {
+        load_jxl(src_path)
+    } else if RAW_EXTENSIONS.contains(&ext.as_str()) {
+        super::raw_utils::extract_embedded_jpeg_fast(src_path)
+            .and_then(|bytes| image::load_from_memory(&bytes).ok())
+            .map(|img| apply_exif_orientation(img, src_path))
+    } else {
+        image::open(src_path)
+            .ok()
+            .map(|img| apply_exif_orientation(img, src_path))
+    }
+}
+
+fn resolve_export_ext(src_ext: &str, format: &str) -> String {
+    match format {
+        "jpeg" | "jpg" => "jpg".to_string(),
+        "png" => "png".to_string(),
+        "webp" => "webp".to_string(),
+        "avif" => "avif".to_string(),
+        _ => {
+            if src_ext == "jxl" || RAW_EXTENSIONS.contains(&src_ext) || src_ext.is_empty() {
+                "jpg".to_string()
+            } else {
+                src_ext.to_string()
+            }
+        }
+    }
+}
+
+fn assign_unique_output_paths(
+    paths: &[String],
+    dest_dir: &Path,
+    format: &str,
+) -> Vec<(String, PathBuf, String)> {
+    let mut used_names: HashSet<String> = HashSet::with_capacity(paths.len());
+    let mut plan = Vec::with_capacity(paths.len());
+
+    for path_str in paths {
+        let src_path = Path::new(path_str);
+        let src_ext = src_path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+
+        let out_ext = if VIDEO_EXTENSIONS.contains(&src_ext.as_str()) {
+            src_ext.clone()
+        } else {
+            resolve_export_ext(&src_ext, format)
+        };
+
+        let stem = src_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "export".to_string());
+
+        let mut candidate = if out_ext.is_empty() {
+            stem.clone()
+        } else {
+            format!("{}.{}", stem, out_ext)
+        };
+        let mut counter = 1u32;
+        while !used_names.insert(candidate.to_lowercase()) {
+            candidate = if out_ext.is_empty() {
+                format!("{}_{}", stem, counter)
+            } else {
+                format!("{}_{}.{}", stem, counter, out_ext)
+            };
+            counter += 1;
+        }
+
+        plan.push((path_str.clone(), dest_dir.join(candidate), out_ext));
+    }
+
+    plan
+}
+
+fn encode_image_to_path(
+    image: &DynamicImage,
+    out_path: &Path,
+    out_ext: &str,
+    quality: Option<u8>,
+) -> bool {
+    match out_ext {
+        "jpg" | "jpeg" => {
+            let q = quality.unwrap_or(95);
+            if let Ok(file) = fs::File::create(out_path) {
+                let writer = BufWriter::new(file);
+                let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(writer, q);
+                image.write_with_encoder(encoder).is_ok()
+            } else {
+                false
+            }
+        }
+        "avif" => {
+            let q = quality.unwrap_or(80);
+            if let Ok(file) = fs::File::create(out_path) {
+                let writer = BufWriter::new(file);
+                let encoder =
+                    image::codecs::avif::AvifEncoder::new_with_speed_quality(writer, 4, q);
+                image.write_with_encoder(encoder).is_ok()
+            } else {
+                false
+            }
+        }
+        _ => {
+            if let Some(fmt) = image::ImageFormat::from_extension(out_ext) {
+                image.save_with_format(out_path, fmt).is_ok()
+            } else {
+                image.save(out_path).is_ok()
+            }
+        }
+    }
+}
+
 /// Batch export files to destination folder with format conversion, resizing, watermarking, and EXIF stripping
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
@@ -187,8 +397,9 @@ pub async fn export_files(
 
         let count = std::sync::atomic::AtomicU32::new(0);
         let should_strip_exif = strip_exif.unwrap_or(false);
+        let plan = assign_unique_output_paths(&paths, dest_path, &format);
 
-        paths.par_iter().for_each(|path_str| {
+        plan.par_iter().for_each(|(path_str, out_path, out_ext)| {
             let src_path = Path::new(path_str);
             if !src_path.exists() {
                 return;
@@ -199,27 +410,13 @@ pub async fn export_files(
                 .map(|e| e.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
             if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
-                let filename = src_path.file_name().unwrap_or_default();
-                let dest_file = dest_path.join(filename);
-                if fs::copy(src_path, dest_file).is_ok() {
+                if fs::copy(src_path, out_path).is_ok() {
                     count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 return;
             }
 
-            let img = if ext == "jxl" {
-                load_jxl(src_path)
-            } else if RAW_EXTENSIONS.contains(&ext.as_str()) {
-                if let Some(bytes) = super::raw_utils::extract_embedded_jpeg(src_path) {
-                    image::load_from_memory(&bytes).ok()
-                } else {
-                    None
-                }
-            } else {
-                image::open(src_path).ok()
-            };
-
-            if let Some(mut image) = img {
+            if let Some(mut image) = decode_image_for_processing(src_path) {
                 if max_width.is_some() || max_height.is_some() {
                     let w = max_width.unwrap_or(u32::MAX);
                     let h = max_height.unwrap_or(u32::MAX);
@@ -232,51 +429,12 @@ pub async fn export_files(
                     }
                 }
 
-                let stem = src_path.file_stem().unwrap_or_default().to_string_lossy();
-                let out_ext = match format.as_str() {
-                    "jpeg" | "jpg" => "jpg",
-                    "png" => "png",
-                    "webp" => "webp",
-                    "avif" => "avif",
-                    _ => &ext,
-                };
-
-                let out_filename = format!("{}.{}", stem, out_ext);
-                let out_path = dest_path.join(out_filename);
-
-                let save_success = match out_ext {
-                    "jpg" | "jpeg" => {
-                        let q = quality.unwrap_or(95);
-                        if let Ok(file) = fs::File::create(&out_path) {
-                            let encoder =
-                                image::codecs::jpeg::JpegEncoder::new_with_quality(file, q);
-                            image.write_with_encoder(encoder).is_ok()
-                        } else {
-                            false
-                        }
-                    }
-                    "avif" => {
-                        let q = quality.unwrap_or(80);
-                        if let Ok(file) = fs::File::create(&out_path) {
-                            let encoder = image::codecs::avif::AvifEncoder::new_with_speed_quality(
-                                file, 4, q,
-                            );
-                            image.write_with_encoder(encoder).is_ok()
-                        } else {
-                            false
-                        }
-                    }
-                    _ => image.save(&out_path).is_ok(),
-                };
-
-                if save_success {
+                // JpegEncoder emits a fresh JPEG without APP1 EXIF segments,
+                // so no post-encode strip_exif_from_jpeg_file pass is needed.
+                if encode_image_to_path(&image, out_path, out_ext, quality) {
                     count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-                    if should_strip_exif {
-                        if out_ext == "jpg" || out_ext == "jpeg" {
-                            let _ = strip_exif_from_jpeg_file(&out_path);
-                        }
-                    } else if format == "original" {
+                    if !should_strip_exif && format == "original" {
                         let xmp_src = src_path.with_extension("xmp");
                         if xmp_src.exists() {
                             let xmp_dest = out_path.with_extension("xmp");
@@ -319,7 +477,7 @@ pub async fn batch_export_advanced(
     preset: String,
     watermark_text: Option<String>,
 ) -> Result<ExportSummary, String> {
-    let (max_dim, quality, format, strip_exif) = match preset.as_str() {
+    let (max_dim, quality, format, _strip_exif) = match preset.as_str() {
         "web" => (1920, 85, "jpg", true),
         "print" => (4000, 95, "jpg", false),
         "social" => (1080, 80, "jpg", true),
@@ -333,46 +491,26 @@ pub async fn batch_export_advanced(
             return Err("Destination directory does not exist".into());
         }
 
-        let total = paths.len() as u32;
+        let plan = assign_unique_output_paths(&paths, dest_path, format);
+        let total = plan.len() as u32;
+        let progress_step = if total > 200 {
+            10
+        } else if total > 50 {
+            5
+        } else {
+            1
+        };
+
         let exported_count = std::sync::atomic::AtomicU32::new(0);
         let failed_count = std::sync::atomic::AtomicU32::new(0);
         let total_bytes = std::sync::atomic::AtomicU64::new(0);
         let processed = std::sync::atomic::AtomicU32::new(0);
 
-        paths.par_iter().for_each(|path_str| {
+        plan.par_iter().for_each(|(path_str, out_path, out_ext)| {
             let src_path = Path::new(path_str);
             if !src_path.exists() {
                 failed_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let current = processed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                let _ = app.emit(
-                    "export-progress",
-                    ExportProgress {
-                        current,
-                        total,
-                        current_file: path_str.clone(),
-                    },
-                );
-                return;
-            }
-
-            let ext = src_path
-                .extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-
-            let img = if ext == "jxl" {
-                load_jxl(src_path)
-            } else if RAW_EXTENSIONS.contains(&ext.as_str()) {
-                if let Some(bytes) = super::raw_utils::extract_embedded_jpeg(src_path) {
-                    image::load_from_memory(&bytes).ok()
-                } else {
-                    None
-                }
-            } else {
-                image::open(src_path).ok()
-            };
-
-            if let Some(mut image) = img {
+            } else if let Some(mut image) = decode_image_for_processing(src_path) {
                 image = image.resize(max_dim, max_dim, image::imageops::FilterType::Lanczos3);
 
                 if let Some(ref text) = watermark_text {
@@ -381,41 +519,10 @@ pub async fn batch_export_advanced(
                     }
                 }
 
-                let stem = src_path.file_stem().unwrap_or_default().to_string_lossy();
-                let out_filename = format!("{}.{}", stem, format);
-                let out_path = dest_path.join(out_filename);
-
-                let save_success = match format {
-                    "jpg" | "jpeg" => {
-                        if let Ok(file) = fs::File::create(&out_path) {
-                            let encoder =
-                                image::codecs::jpeg::JpegEncoder::new_with_quality(file, quality);
-                            image.write_with_encoder(encoder).is_ok()
-                        } else {
-                            false
-                        }
-                    }
-                    "avif" => {
-                        if let Ok(file) = fs::File::create(&out_path) {
-                            let encoder = image::codecs::avif::AvifEncoder::new_with_speed_quality(
-                                file, 4, quality,
-                            );
-                            image.write_with_encoder(encoder).is_ok()
-                        } else {
-                            false
-                        }
-                    }
-                    _ => image.save(&out_path).is_ok(),
-                };
-
-                if save_success {
+                if encode_image_to_path(&image, out_path, out_ext, Some(quality)) {
                     exported_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if let Ok(meta) = fs::metadata(&out_path) {
+                    if let Ok(meta) = fs::metadata(out_path) {
                         total_bytes.fetch_add(meta.len(), std::sync::atomic::Ordering::SeqCst);
-                    }
-
-                    if strip_exif && (format == "jpg" || format == "jpeg") {
-                        let _ = strip_exif_from_jpeg_file(&out_path);
                     }
                 } else {
                     failed_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -425,14 +532,16 @@ pub async fn batch_export_advanced(
             }
 
             let current = processed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            let _ = app.emit(
-                "export-progress",
-                ExportProgress {
-                    current,
-                    total,
-                    current_file: path_str.clone(),
-                },
-            );
+            if current.is_multiple_of(progress_step) || current == total || current == 1 {
+                let _ = app.emit(
+                    "export-progress",
+                    ExportProgress {
+                        current,
+                        total,
+                        current_file: path_str.clone(),
+                    },
+                );
+            }
         });
 
         let elapsed = start_time.elapsed().as_millis() as u64;

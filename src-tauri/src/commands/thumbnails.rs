@@ -2,29 +2,178 @@ use crate::models::image_info::{RAW_EXTENSIONS, VIDEO_EXTENSIONS};
 use image::imageops::FilterType;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const THUMBNAIL_SIZE: u32 = 256;
+const MAX_THUMBNAIL_CACHE_ENTRIES: usize = 20_000;
 
-static THUMBNAIL_PATH_CACHE: Lazy<RwLock<HashMap<String, String>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
+#[derive(Clone)]
+struct CachedThumbEntry {
+    thumb_path: String,
+    mtime: u64,
+    file_size: u64,
+}
+
+struct BoundedThumbCache {
+    map: HashMap<String, CachedThumbEntry>,
+    order: VecDeque<String>,
+}
+
+impl BoundedThumbCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn insert(&mut self, path: String, entry: CachedThumbEntry) {
+        if !self.map.contains_key(&path) {
+            while self.map.len() >= MAX_THUMBNAIL_CACHE_ENTRIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(path.clone());
+        }
+        self.map.insert(path, entry);
+    }
+
+    fn remove(&mut self, path: &str) {
+        self.map.remove(path);
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+static THUMBNAIL_PATH_CACHE: Lazy<RwLock<BoundedThumbCache>> =
+    Lazy::new(|| RwLock::new(BoundedThumbCache::new()));
+
+pub fn get_file_mtime_and_size(path: &Path) -> (u64, u64) {
+    match fs::metadata(path) {
+        Ok(m) => {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (mtime, m.len())
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+pub fn get_thumbnail_cache_dir() -> PathBuf {
+    let settings = super::settings::load_settings();
+    let dir = if settings.thumbnail_cache_path.trim().is_empty() {
+        dirs::home_dir()
+            .unwrap_or_default()
+            .join(".wiphoto")
+            .join("cache")
+            .join("thumbnails")
+    } else {
+        PathBuf::from(settings.thumbnail_cache_path)
+    };
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn get_preview_cache_dir() -> PathBuf {
+    let dir = dirs::home_dir()
+        .unwrap_or_default()
+        .join(".wiphoto")
+        .join("cache")
+        .join("previews");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn versioned_path_hash(path: &str, mtime: u64, file_size: u64, extra: Option<u32>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(path.as_bytes());
+    hasher.update(b"|");
+    hasher.update(mtime.to_le_bytes());
+    hasher.update(file_size.to_le_bytes());
+    if let Some(ex) = extra {
+        hasher.update(ex.to_le_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
 
 /// Helper: Store thumbnail mapping in memory cache
 pub fn update_in_memory_thumbnail_cache(path: String, thumb_path: String) {
-    THUMBNAIL_PATH_CACHE.write().insert(path, thumb_path);
+    let (mtime, file_size) = get_file_mtime_and_size(Path::new(&path));
+    THUMBNAIL_PATH_CACHE.write().insert(
+        path,
+        CachedThumbEntry {
+            thumb_path,
+            mtime,
+            file_size,
+        },
+    );
 }
 
-/// Helper: Lookup thumbnail path from memory cache
+/// Invalidate cached thumbnail entry when an image is modified/moved/deleted
+pub fn invalidate_thumbnail_cache(path: &str) {
+    THUMBNAIL_PATH_CACHE.write().remove(path);
+}
+
+/// Helper: Lookup thumbnail path from memory cache (verifies existence & mtime/size)
 pub fn get_cached_thumbnail_path(path: &str) -> Option<String> {
     let cache_read = THUMBNAIL_PATH_CACHE.read();
-    if let Some(cached_file) = cache_read.get(path) {
-        if Path::new(cached_file).exists() {
-            return Some(cached_file.clone());
+    if let Some(entry) = cache_read.map.get(path) {
+        if Path::new(&entry.thumb_path).exists() {
+            if entry.mtime != 0 || entry.file_size != 0 {
+                let (cur_mtime, cur_size) = get_file_mtime_and_size(Path::new(path));
+                if cur_mtime != entry.mtime || cur_size != entry.file_size {
+                    return None;
+                }
+            }
+            return Some(entry.thumb_path.clone());
         }
     }
     None
+}
+
+/// Helper: Generate or load cached video placeholder thumbnail
+pub fn generate_video_placeholder(cache_dir: &Path, hash: &str) -> Option<String> {
+    let cache_file = cache_dir.join(format!("vid_{}.jpg", hash));
+    if cache_file.exists() {
+        return Some(cache_file.to_string_lossy().to_string());
+    }
+
+    let mut img = image::RgbaImage::new(THUMBNAIL_SIZE, THUMBNAIL_SIZE);
+    for pixel in img.pixels_mut() {
+        *pixel = image::Rgba([40, 44, 58, 255]);
+    }
+    let cx = THUMBNAIL_SIZE as f32 / 2.0;
+    let cy = THUMBNAIL_SIZE as f32 / 2.0;
+    let size = 40.0f32;
+    for y in 0..THUMBNAIL_SIZE {
+        for x in 0..THUMBNAIL_SIZE {
+            let fx = x as f32 - cx + size * 0.3;
+            let fy = y as f32 - cy;
+            if fx >= -size * 0.5 && fx <= size * 0.5 {
+                let max_y = size * 0.5 * (1.0 - fx / (size * 0.5));
+                if fy.abs() <= max_y {
+                    img.put_pixel(x, y, image::Rgba([200, 200, 200, 220]));
+                }
+            }
+        }
+    }
+    let _ = fs::create_dir_all(cache_dir);
+    let _ = image::DynamicImage::ImageRgba8(img)
+        .save_with_format(&cache_file, image::ImageFormat::Jpeg);
+    Some(cache_file.to_string_lossy().to_string())
 }
 
 /// Helper: Get cached thumbnail path or generate thumbnail synchronously on disk
@@ -38,26 +187,21 @@ pub fn get_or_generate_thumbnail_sync(path: &str) -> Result<String, String> {
         return Ok(cached_file);
     }
 
-    let cache_dir = dirs::home_dir()
-        .unwrap_or_default()
-        .join(".wiphoto")
-        .join("cache")
-        .join("thumbnails");
-    let _ = fs::create_dir_all(&cache_dir);
-
-    let hash = {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(path.as_bytes());
-        hex::encode(hasher.finalize())
-    };
+    let cache_dir = get_thumbnail_cache_dir();
+    let (mtime, file_size) = get_file_mtime_and_size(file_path);
+    let hash = versioned_path_hash(path, mtime, file_size, None);
     let cache_file = cache_dir.join(format!("{}.jpg", hash));
     let cache_file_str = cache_file.to_string_lossy().to_string();
 
     if cache_file.exists() {
-        THUMBNAIL_PATH_CACHE
-            .write()
-            .insert(path.to_string(), cache_file_str.clone());
+        THUMBNAIL_PATH_CACHE.write().insert(
+            path.to_string(),
+            CachedThumbEntry {
+                thumb_path: cache_file_str.clone(),
+                mtime,
+                file_size,
+            },
+        );
         return Ok(cache_file_str);
     }
 
@@ -67,45 +211,34 @@ pub fn get_or_generate_thumbnail_sync(path: &str) -> Result<String, String> {
         .unwrap_or_default();
 
     if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
-        let mut img = image::RgbaImage::new(THUMBNAIL_SIZE, THUMBNAIL_SIZE);
-        for pixel in img.pixels_mut() {
-            *pixel = image::Rgba([40, 44, 58, 255]);
+        if let Some(vid_path) = generate_video_placeholder(&cache_dir, &hash) {
+            THUMBNAIL_PATH_CACHE.write().insert(
+                path.to_string(),
+                CachedThumbEntry {
+                    thumb_path: vid_path.clone(),
+                    mtime,
+                    file_size,
+                },
+            );
+            return Ok(vid_path);
         }
-        let cx = THUMBNAIL_SIZE as f32 / 2.0;
-        let cy = THUMBNAIL_SIZE as f32 / 2.0;
-        let size = 40.0f32;
-        for y in 0..THUMBNAIL_SIZE {
-            for x in 0..THUMBNAIL_SIZE {
-                let fx = x as f32 - cx + size * 0.3;
-                let fy = y as f32 - cy;
-                if fx >= -size * 0.5 && fx <= size * 0.5 {
-                    let max_y = size * 0.5 * (1.0 - fx / (size * 0.5));
-                    if fy.abs() <= max_y {
-                        img.put_pixel(x, y, image::Rgba([200, 200, 200, 220]));
-                    }
-                }
-            }
-        }
-        let _ = image::DynamicImage::ImageRgba8(img)
-            .save_with_format(&cache_file, image::ImageFormat::Jpeg);
-        THUMBNAIL_PATH_CACHE
-            .write()
-            .insert(path.to_string(), cache_file_str.clone());
-        return Ok(cache_file_str);
+        return Err("Failed to generate video placeholder".into());
     }
 
     let img = if ext == "jxl" {
-        crate::commands::export::load_jxl(file_path)
+        super::export::load_jxl(file_path)
             .ok_or_else(|| "Failed to decode JXL image".to_string())?
     } else if RAW_EXTENSIONS.contains(&ext.as_str()) {
-        if let Some(bytes) = super::raw_utils::extract_embedded_jpeg(file_path) {
-            image::load_from_memory(&bytes)
-                .map_err(|e| format!("Failed to decode embedded RAW JPEG: {}", e))?
+        if let Some(bytes) = super::raw_utils::extract_embedded_jpeg_fast(file_path) {
+            let decoded = image::load_from_memory(&bytes)
+                .map_err(|e| format!("Failed to decode embedded RAW JPEG: {}", e))?;
+            super::export::apply_exif_orientation(decoded, file_path)
         } else {
             return Err("Failed to extract preview from RAW file".into());
         }
     } else {
-        image::open(file_path).map_err(|e| format!("Failed to open image: {}", e))?
+        let decoded = image::open(file_path).map_err(|e| format!("Failed to open image: {}", e))?;
+        super::export::apply_exif_orientation(decoded, file_path)
     };
 
     let thumb = img.resize(THUMBNAIL_SIZE, THUMBNAIL_SIZE, FilterType::Triangle);
@@ -114,9 +247,14 @@ pub fn get_or_generate_thumbnail_sync(path: &str) -> Result<String, String> {
         .save_with_format(&cache_file, image::ImageFormat::Jpeg)
         .map_err(|e| format!("Failed to save thumbnail: {}", e))?;
 
-    THUMBNAIL_PATH_CACHE
-        .write()
-        .insert(path.to_string(), cache_file_str.clone());
+    THUMBNAIL_PATH_CACHE.write().insert(
+        path.to_string(),
+        CachedThumbEntry {
+            thumb_path: cache_file_str.clone(),
+            mtime,
+            file_size,
+        },
+    );
     Ok(cache_file_str)
 }
 
@@ -132,7 +270,7 @@ pub async fn get_thumbnail(path: String) -> Result<String, String> {
         .map_err(|e| format!("Task join error: {}", e))?
 }
 
-/// Load full-resolution image file path (Zero-Copy, with preview cache for RAW/resized)
+/// Load full-resolution image file path (Zero-Copy, with versioned preview cache for RAW/resized)
 #[tauri::command]
 pub async fn load_full_image(path: String, max_size: Option<u32>) -> Result<String, String> {
     let file_path = Path::new(&path);
@@ -154,42 +292,18 @@ pub async fn load_full_image(path: String, max_size: Option<u32>) -> Result<Stri
 
     let path_clone = path.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let cache_dir = dirs::home_dir()
-            .unwrap_or_default()
-            .join(".wiphoto")
-            .join("cache")
-            .join("previews");
-        let _ = fs::create_dir_all(&cache_dir);
-
-        let hash = {
-            use sha2::{Digest, Sha256};
-            let mut hasher = Sha256::new();
-            hasher.update(path_clone.as_bytes());
-            if let Some(max) = max_size {
-                hasher.update(max.to_string().as_bytes());
-            }
-            hex::encode(hasher.finalize())
-        };
+        let src_path = Path::new(&path_clone);
+        let cache_dir = get_preview_cache_dir();
+        let (mtime, file_size) = get_file_mtime_and_size(src_path);
+        let hash = versioned_path_hash(&path_clone, mtime, file_size, max_size);
         let preview_file = cache_dir.join(format!("{}.jpg", hash));
 
         if preview_file.exists() {
             return Ok(preview_file.to_string_lossy().to_string());
         }
 
-        // Support RAW formats and resizing
-        let img = if ext == "jxl" {
-            crate::commands::export::load_jxl(Path::new(&path_clone))
-                .ok_or_else(|| "Failed to decode JXL image".to_string())?
-        } else if is_raw {
-            if let Some(bytes) = super::raw_utils::extract_embedded_jpeg(Path::new(&path_clone)) {
-                image::load_from_memory(&bytes)
-                    .map_err(|e| format!("Failed to decode embedded RAW JPEG: {}", e))?
-            } else {
-                return Err("Failed to extract preview from RAW file".into());
-            }
-        } else {
-            image::open(Path::new(&path_clone)).map_err(|e| format!("Failed to open: {}", e))?
-        };
+        let img = super::export::decode_image_for_processing(src_path)
+            .ok_or_else(|| "Failed to decode image preview".to_string())?;
 
         let img = if let Some(max) = max_size {
             let (w, h) = image::GenericImageView::dimensions(&img);
@@ -211,74 +325,87 @@ pub async fn load_full_image(path: String, max_size: Option<u32>) -> Result<Stri
     .map_err(|e| format!("Task join error: {}", e))?
 }
 
-/// Clear thumbnail cache
-#[tauri::command]
-pub fn clear_thumbnail_cache() -> Result<u32, String> {
-    THUMBNAIL_PATH_CACHE.write().clear();
-
-    let cache_dir = dirs::home_dir()
-        .unwrap_or_default()
-        .join(".wiphoto")
-        .join("cache")
-        .join("thumbnails");
-
+fn clear_jpg_cache_dir(dir: &Path) -> u32 {
     let mut count = 0u32;
-    if cache_dir.exists() {
-        if let Ok(entries) = fs::read_dir(&cache_dir) {
+    if dir.exists() {
+        if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
-                if entry.path().extension().is_some_and(|e| e == "jpg") {
-                    let _ = fs::remove_file(entry.path());
+                let p = entry.path();
+                if p.extension().is_some_and(|e| e == "jpg") && fs::remove_file(p).is_ok() {
                     count += 1;
                 }
             }
         }
     }
-    Ok(count)
+    count
 }
 
-/// Auto-prune thumbnail cache files older than 30 days
-pub fn auto_prune_thumbnail_cache() -> Result<u32, String> {
-    let cache_dir = dirs::home_dir()
-        .unwrap_or_default()
-        .join(".wiphoto")
-        .join("cache")
-        .join("thumbnails");
-    if !cache_dir.exists() {
-        return Ok(0);
+fn prune_jpg_cache_dir(dir: &Path, max_age: std::time::Duration) -> u32 {
+    if !dir.exists() {
+        return 0;
     }
-
     let mut count = 0u32;
     let now = std::time::SystemTime::now();
-    let max_age = std::time::Duration::from_secs(30 * 24 * 60 * 60); // 30 days
-
-    if let Ok(entries) = fs::read_dir(&cache_dir) {
+    if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().is_some_and(|e| e == "jpg") {
-                let mut should_delete = false;
-                if let Ok(metadata) = fs::metadata(&path) {
-                    if let Ok(modified) = metadata.modified() {
-                        if let Ok(age) = now.duration_since(modified) {
-                            if age > max_age {
-                                should_delete = true;
-                            }
-                        }
-                    }
-                }
-                if should_delete {
-                    let _ = fs::remove_file(path);
+                let should_delete = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|modified| now.duration_since(modified).ok())
+                    .is_some_and(|age| age > max_age);
+                if should_delete && fs::remove_file(path).is_ok() {
                     count += 1;
                 }
             }
         }
     }
-    Ok(count)
+    count
+}
+
+/// Clear thumbnail and preview caches
+pub fn clear_thumbnail_cache() -> Result<u32, String> {
+    THUMBNAIL_PATH_CACHE.write().clear();
+    let thumb_dir = get_thumbnail_cache_dir();
+    let preview_dir = get_preview_cache_dir();
+    Ok(clear_jpg_cache_dir(&thumb_dir) + clear_jpg_cache_dir(&preview_dir))
+}
+
+#[tauri::command(rename = "clear_thumbnail_cache")]
+pub async fn clear_thumbnail_cache_cmd() -> Result<u32, String> {
+    tauri::async_runtime::spawn_blocking(clear_thumbnail_cache)
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
+}
+
+/// Auto-prune thumbnail and preview cache files older than 30 days
+pub fn auto_prune_thumbnail_cache() -> Result<u32, String> {
+    let max_age = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+    let thumb_dir = get_thumbnail_cache_dir();
+    let preview_dir = get_preview_cache_dir();
+    Ok(prune_jpg_cache_dir(&thumb_dir, max_age) + prune_jpg_cache_dir(&preview_dir, max_age))
+}
+
+fn encode_asset_url_path(path: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(path.len());
+    for byte in path.as_bytes() {
+        match byte {
+            b'%' | b'#' | b'?' | b' ' | b'&' | b'+' | b'"' | b'<' | b'>' | b'|' | b'^'
+            | b'`' | b'{' | b'}' | b'[' | b']' | 0x00..=0x1F | 0x7F => {
+                let _ = write!(out, "%{:02X}", byte);
+            }
+            _ => out.push(*byte as char),
+        }
+    }
+    out
 }
 
 /// Get asset protocol URL for zero-copy rendering (PROJECT.md contract)
 #[tauri::command]
 pub fn get_image_url(path: String) -> String {
-    format!("asset://localhost/{}", path)
+    format!("asset://localhost/{}", encode_asset_url_path(&path))
 }
 
 #[cfg(test)]
@@ -289,5 +416,19 @@ mod tests {
     fn test_get_image_url() {
         let url = get_image_url("C:/photos/test.jpg".into());
         assert_eq!(url, "asset://localhost/C:/photos/test.jpg");
+    }
+
+    #[test]
+    fn test_get_image_url_encodes_reserved_chars() {
+        let url = get_image_url("C:/photos/my #1 photo?.jpg".into());
+        assert_eq!(
+            url,
+            "asset://localhost/C:/photos/my%20%231%20photo%3F.jpg"
+        );
+        let path_part = url.strip_prefix("asset://localhost/").unwrap();
+        assert_eq!(
+            crate::decode_percent(path_part),
+            "C:/photos/my #1 photo?.jpg"
+        );
     }
 }

@@ -3,11 +3,14 @@ use once_cell::sync::OnceCell;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tract_onnx::prelude::*;
 
 pub type ModelType = SimplePlan<TypedFact, Box<dyn TypedOp>, TypedModel>;
 static MODEL: OnceCell<ModelType> = OnceCell::new();
 static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static IS_DUMMY_MODEL: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug)]
 pub struct Detection {
@@ -25,6 +28,10 @@ pub struct ImageAnalysisResult {
 
 pub fn get_model() -> Option<&'static ModelType> {
     MODEL.get()
+}
+
+pub fn is_dummy_model() -> bool {
+    IS_DUMMY_MODEL.load(Ordering::Relaxed)
 }
 
 /// Create a dummy ONNX model graph in tract for offline execution
@@ -70,7 +77,9 @@ pub fn init_dummy_model() -> Result<(), String> {
     }
 
     let dummy_model = create_dummy_model()?;
-    let _ = MODEL.set(dummy_model);
+    if MODEL.set(dummy_model).is_ok() {
+        IS_DUMMY_MODEL.store(true, Ordering::Relaxed);
+    }
     Ok(())
 }
 
@@ -95,11 +104,13 @@ pub fn init_model() -> Result<(), String> {
     let _ = fs::create_dir_all(&model_dir);
     let model_path = model_dir.join("yolov8n.onnx");
 
-    let needs_download = !model_path.exists()
-        || fs::metadata(&model_path).map(|m| m.len()).unwrap_or(0) < 10_000_000;
+    let needs_download =
+        !model_path.exists() || fs::metadata(&model_path).map(|m| m.len()).unwrap_or(0) == 0;
 
     if needs_download {
-        log::info!("ONNX model not found or corrupt/incomplete. Downloading YOLOv8n from GitHub Releases...");
+        log::info!(
+            "ONNX model not found or empty. Downloading YOLOv8n from GitHub Releases..."
+        );
         if let Err(e) = download_model(&model_path) {
             log::warn!(
                 "Failed to download ONNX model: {}. Falling back to offline dummy ONNX model...",
@@ -107,7 +118,9 @@ pub fn init_model() -> Result<(), String> {
             );
             let _ = fs::remove_file(&model_path);
             let dummy_model = create_dummy_model()?;
-            let _ = MODEL.set(dummy_model);
+            if MODEL.set(dummy_model).is_ok() {
+                IS_DUMMY_MODEL.store(true, Ordering::Relaxed);
+            }
             return Ok(());
         }
     }
@@ -120,7 +133,9 @@ pub fn init_model() -> Result<(), String> {
         .and_then(|m| m.into_runnable())
     {
         Ok(model) => {
-            let _ = MODEL.set(model);
+            if MODEL.set(model).is_ok() {
+                IS_DUMMY_MODEL.store(false, Ordering::Relaxed);
+            }
             Ok(())
         }
         Err(e) => {
@@ -128,8 +143,11 @@ pub fn init_model() -> Result<(), String> {
                 "Failed to load ONNX model file: {}. Falling back to offline dummy ONNX model...",
                 e
             );
+            let _ = fs::remove_file(&model_path);
             let dummy_model = create_dummy_model()?;
-            let _ = MODEL.set(dummy_model);
+            if MODEL.set(dummy_model).is_ok() {
+                IS_DUMMY_MODEL.store(true, Ordering::Relaxed);
+            }
             Ok(())
         }
     }
@@ -137,8 +155,14 @@ pub fn init_model() -> Result<(), String> {
 
 fn download_model(dest: &Path) -> Result<(), String> {
     let url = "https://github.com/CVHub520/X-AnyLabeling/releases/download/v0.1.0/yolov8n.onnx";
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(60))
+        .timeout(Duration::from_secs(120))
+        .build();
 
-    let response = ureq::get(url)
+    let response = agent
+        .get(url)
         .call()
         .map_err(|e| format!("HTTP request failed: {}", e))?;
 
@@ -152,40 +176,66 @@ fn download_model(dest: &Path) -> Result<(), String> {
         total_size as f64 / 1_048_576.0
     );
 
+    let tmp_dest = dest.with_extension("onnx.tmp");
     let mut reader = response.into_reader();
-    let mut file =
-        fs::File::create(dest).map_err(|e| format!("Failed to create destination file: {}", e))?;
+    {
+        let mut file = fs::File::create(&tmp_dest)
+            .map_err(|e| format!("Failed to create temp model file: {}", e))?;
 
-    let mut buffer = [0; 16384];
-    let mut downloaded = 0;
-    let mut last_percent = 0;
+        let mut buffer = [0; 16384];
+        let mut downloaded = 0u64;
+        let mut last_percent = 0u32;
 
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => {
-                file.write_all(&buffer[..n])
-                    .map_err(|e| format!("Failed to write data: {}", e))?;
-                downloaded += n as u64;
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = file.write_all(&buffer[..n]) {
+                        let _ = fs::remove_file(&tmp_dest);
+                        return Err(format!("Failed to write data: {}", e));
+                    }
+                    downloaded += n as u64;
 
-                if total_size > 0 {
-                    if let Some(result) = (downloaded * 100).checked_div(total_size) {
-                        let percent = result as u32;
-                        if percent >= last_percent + 10 || percent == 100 {
-                            log::info!(
-                                "Model download progress: {}% ({} / {} bytes)",
-                                percent,
-                                downloaded,
-                                total_size
-                            );
-                            last_percent = percent;
+                    if total_size > 0 {
+                        if let Some(result) = (downloaded * 100).checked_div(total_size) {
+                            let percent = result as u32;
+                            if percent >= last_percent + 10 || percent == 100 {
+                                log::info!(
+                                    "Model download progress: {}% ({} / {} bytes)",
+                                    percent,
+                                    downloaded,
+                                    total_size
+                                );
+                                last_percent = percent;
+                            }
                         }
                     }
                 }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_dest);
+                    return Err(format!("Socket read error: {}", e));
+                }
             }
-            Err(e) => {
-                return Err(format!("Socket read error: {}", e));
-            }
+        }
+
+        if total_size > 0 && downloaded != total_size {
+            let _ = fs::remove_file(&tmp_dest);
+            return Err(format!(
+                "Incomplete download: expected {} bytes, got {}",
+                total_size, downloaded
+            ));
+        }
+
+        file.sync_all()
+            .map_err(|e| format!("Failed to sync downloaded model: {}", e))?;
+    }
+
+    if fs::rename(&tmp_dest, dest).is_err() {
+        let _ = fs::remove_file(dest);
+        if fs::rename(&tmp_dest, dest).is_err() {
+            fs::copy(&tmp_dest, dest)
+                .map_err(|e| format!("Failed to finalize model file: {}", e))?;
+            let _ = fs::remove_file(&tmp_dest);
         }
     }
 
@@ -213,57 +263,47 @@ fn iou(box1: &[f32; 4], box2: &[f32; 4]) -> f32 {
 
 fn nms(mut detections: Vec<Detection>, iou_threshold: f32) -> Vec<Detection> {
     detections.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
+        a.score
+            .partial_cmp(&b.score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let mut kept = Vec::new();
 
-    while !detections.is_empty() {
-        let best = detections.remove(0);
-        let mut i = 0;
-        while i < detections.len() {
-            if detections[i].class_id == best.class_id
-                && iou(&best.bbox, &detections[i].bbox) > iou_threshold
-            {
-                detections.remove(i);
-            } else {
-                i += 1;
-            }
-        }
+    while let Some(best) = detections.pop() {
+        detections.retain(|det| {
+            !(det.class_id == best.class_id && iou(&best.bbox, &det.bbox) > iou_threshold)
+        });
         kept.push(best);
     }
 
     kept
 }
 
-/// Analyze image file and return face/animal/object tags
-pub fn analyze_image(path: &Path) -> Option<ImageAnalysisResult> {
+/// Run YOLOv8 analysis on an already-decoded DynamicImage
+pub fn analyze_dynamic_image(img: &image::DynamicImage) -> Option<ImageAnalysisResult> {
     let model = get_model()?;
 
-    // Load and resize to 640x640
-    let img = image::open(path).ok()?;
     let resized = img.resize_exact(640, 640, image::imageops::FilterType::Triangle);
-
-    // Prepare NCHW f32 tensor input
-    let mut tensor = tract_ndarray::Array4::<f32>::zeros((1, 3, 640, 640));
     let rgb = resized.to_rgb8();
-    for y in 0..640 {
-        for x in 0..640 {
-            let pixel = rgb.get_pixel(x, y);
-            tensor[[0, 0, y as usize, x as usize]] = pixel[0] as f32 / 255.0; // R
-            tensor[[0, 1, y as usize, x as usize]] = pixel[1] as f32 / 255.0; // G
-            tensor[[0, 2, y as usize, x as usize]] = pixel[2] as f32 / 255.0; // B
+    let raw = rgb.as_raw();
+
+    let mut tensor = tract_ndarray::Array4::<f32>::zeros((1, 3, 640, 640));
+    if let Some(slice) = tensor.as_slice_mut() {
+        let plane = 640 * 640;
+        let (r_plane, rest) = slice.split_at_mut(plane);
+        let (g_plane, b_plane) = rest.split_at_mut(plane);
+        for (idx, px) in raw.chunks_exact(3).enumerate() {
+            r_plane[idx] = px[0] as f32 / 255.0;
+            g_plane[idx] = px[1] as f32 / 255.0;
+            b_plane[idx] = px[2] as f32 / 255.0;
         }
     }
 
     let tract_tensor: Tensor = tensor.into();
 
-    // Run inference
     let result = model.run(tvec!(tract_tensor.into())).ok()?;
     let output = result[0].to_array_view::<f32>().ok()?;
 
-    // YOLOv8 output tensor shape is [1, 84, 8400]
     let mut detections = Vec::new();
 
     for col in 0..8400 {
@@ -296,7 +336,6 @@ pub fn analyze_image(path: &Path) -> Option<ImageAnalysisResult> {
         }
     }
 
-    // Run Non-Maximum Suppression to deduplicate bounding boxes
     let clean_detections = nms(detections, 0.45);
 
     let mut faces_count = 0;
@@ -307,20 +346,15 @@ pub fn analyze_image(path: &Path) -> Option<ImageAnalysisResult> {
     for det in clean_detections {
         let class_id = det.class_id;
 
-        // Class 0 is "person". We count person detections as faces/people in the photo
         if class_id == 0 {
             faces_count += 1;
-        }
-        // Classes 14-23 are COCO animal classes
-        else if (14..=23).contains(&class_id) {
+        } else if (14..=23).contains(&class_id) {
             animals_count += 1;
             let species_name = get_russian_label(class_id).to_string();
             if !animal_species.contains(&species_name) {
                 animal_species.push(species_name);
             }
-        }
-        // Other classes map to objects/tags
-        else {
+        } else {
             let tag_name = get_russian_label(class_id).to_string();
             if !tags.contains(&tag_name) {
                 tags.push(tag_name);
@@ -334,6 +368,13 @@ pub fn analyze_image(path: &Path) -> Option<ImageAnalysisResult> {
         animal_species,
         tags,
     })
+}
+
+/// Analyze image file and return face/animal/object tags
+pub fn analyze_image(path: &Path) -> Option<ImageAnalysisResult> {
+    let _ = get_model()?;
+    let img = image::open(path).ok()?;
+    analyze_dynamic_image(&img)
 }
 
 fn get_russian_label(class_id: usize) -> &'static str {
@@ -585,81 +626,101 @@ pub fn extract_text_embedding(text: &str) -> Vec<f32> {
     vec
 }
 
-/// Extract 512-dimensional vector embedding from image path
-pub fn extract_image_embedding(path: &Path) -> Vec<f32> {
+fn open_image_for_analysis(path: &Path) -> Option<image::DynamicImage> {
+    if !path.is_file() {
+        return None;
+    }
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ext == "jxl" {
+        crate::commands::export::load_jxl(path)
+    } else if crate::models::image_info::RAW_EXTENSIONS.contains(&ext.as_str()) {
+        crate::commands::raw_utils::extract_embedded_jpeg_fast(path)
+            .and_then(|bytes| image::load_from_memory(&bytes).ok())
+    } else {
+        image::open(path).ok()
+    }
+}
+
+/// Build 512-dim embedding from already-computed analysis and decoded image (single-pass)
+pub fn build_embedding_from_decoded(
+    path: &Path,
+    analysis: Option<&ImageAnalysisResult>,
+    img: Option<&image::DynamicImage>,
+) -> Vec<f32> {
     let mut vec = vec![0.0f32; EMBEDDING_DIM];
 
-    if path.exists() && path.is_file() {
-        // 1. Incorporate YOLOv8 object analysis if available
-        if let Some(analysis) = analyze_image(path) {
-            if analysis.faces_count > 0 {
-                for i in 128..160 {
-                    vec[i] += (analysis.faces_count as f32).min(5.0) * 1.5;
-                }
+    // 1. Incorporate YOLOv8 object analysis if available
+    if let Some(analysis) = analysis {
+        if analysis.faces_count > 0 {
+            for i in 128..160 {
+                vec[i] += (analysis.faces_count as f32).min(5.0) * 1.5;
             }
-            if analysis.animals_count > 0 {
-                for i in 0..32 {
-                    vec[i] += (analysis.animals_count as f32).min(5.0) * 1.5;
-                }
+        }
+        if analysis.animals_count > 0 {
+            for i in 0..32 {
+                vec[i] += (analysis.animals_count as f32).min(5.0) * 1.5;
             }
-            for species in &analysis.animal_species {
-                let spec_lower = species.to_lowercase();
-                if spec_lower.contains("собака") || spec_lower.contains("dog") {
-                    vec[16] += 4.0;
-                }
-                if spec_lower.contains("кот") || spec_lower.contains("cat") {
-                    vec[15] += 4.0;
-                }
+        }
+        for species in &analysis.animal_species {
+            let spec_lower = species.to_lowercase();
+            if spec_lower.contains("собака") || spec_lower.contains("dog") {
+                vec[16] += 4.0;
             }
-            for tag in &analysis.tags {
-                let tag_lower = tag.to_lowercase();
-                if tag_lower.contains("автомобиль") || tag_lower.contains("car") {
-                    for i in 160..192 {
-                        vec[i] += 2.0;
-                    }
+            if spec_lower.contains("кот") || spec_lower.contains("cat") {
+                vec[15] += 4.0;
+            }
+        }
+        for tag in &analysis.tags {
+            let tag_lower = tag.to_lowercase();
+            if tag_lower.contains("автомобиль") || tag_lower.contains("car") {
+                for i in 160..192 {
+                    vec[i] += 2.0;
                 }
             }
         }
+    }
 
-        // 2. Incorporate image visual color features
-        if let Ok(img) = image::open(path) {
-            let resized = img.resize_exact(64, 64, image::imageops::FilterType::Triangle);
-            let rgb = resized.to_rgb8();
-            let mut blue_water_count = 0u32;
-            let mut orange_sun_count = 0u32;
-            let mut green_nature_count = 0u32;
+    // 2. Incorporate image visual color features
+    if let Some(img) = img {
+        let resized = img.resize_exact(64, 64, image::imageops::FilterType::Triangle);
+        let rgb = resized.to_rgb8();
+        let mut blue_water_count = 0u32;
+        let mut orange_sun_count = 0u32;
+        let mut green_nature_count = 0u32;
 
-            for pixel in rgb.pixels() {
-                let r = pixel[0] as f32;
-                let g = pixel[1] as f32;
-                let b = pixel[2] as f32;
+        for pixel in rgb.pixels() {
+            let r = pixel[0] as f32;
+            let g = pixel[1] as f32;
+            let b = pixel[2] as f32;
 
-                if b > r * 1.2 && b > g {
-                    blue_water_count += 1;
-                }
-                if r > 160.0 && g > 80.0 && b < 100.0 {
-                    orange_sun_count += 1;
-                }
-                if g > r * 1.1 && g > b {
-                    green_nature_count += 1;
-                }
+            if b > r * 1.2 && b > g {
+                blue_water_count += 1;
             }
+            if r > 160.0 && g > 80.0 && b < 100.0 {
+                orange_sun_count += 1;
+            }
+            if g > r * 1.1 && g > b {
+                green_nature_count += 1;
+            }
+        }
 
-            let total_pixels = 64.0 * 64.0;
-            if (blue_water_count as f32 / total_pixels) > 0.15 {
-                for i in 32..64 {
-                    vec[i] += (blue_water_count as f32 / total_pixels) * 5.0;
-                }
+        let total_pixels = 64.0 * 64.0;
+        if (blue_water_count as f32 / total_pixels) > 0.15 {
+            for i in 32..64 {
+                vec[i] += (blue_water_count as f32 / total_pixels) * 5.0;
             }
-            if (orange_sun_count as f32 / total_pixels) > 0.10 {
-                for i in 64..96 {
-                    vec[i] += (orange_sun_count as f32 / total_pixels) * 5.0;
-                }
+        }
+        if (orange_sun_count as f32 / total_pixels) > 0.10 {
+            for i in 64..96 {
+                vec[i] += (orange_sun_count as f32 / total_pixels) * 5.0;
             }
-            if (green_nature_count as f32 / total_pixels) > 0.15 {
-                for i in 96..128 {
-                    vec[i] += (green_nature_count as f32 / total_pixels) * 5.0;
-                }
+        }
+        if (green_nature_count as f32 / total_pixels) > 0.15 {
+            for i in 96..128 {
+                vec[i] += (green_nature_count as f32 / total_pixels) * 5.0;
             }
         }
     }
@@ -723,6 +784,21 @@ pub fn extract_image_embedding(path: &Path) -> Vec<f32> {
 
     normalize_vector(&mut vec);
     vec
+}
+
+/// Single-pass decode + YOLOv8 analysis + 512-dim embedding extraction
+pub fn analyze_and_extract_embedding(path: &Path) -> (Option<ImageAnalysisResult>, Vec<f32>, bool) {
+    let img = open_image_for_analysis(path);
+    let decoded_ok = img.is_some();
+    let analysis = img.as_ref().and_then(analyze_dynamic_image);
+    let embedding = build_embedding_from_decoded(path, analysis.as_ref(), img.as_ref());
+    (analysis, embedding, decoded_ok)
+}
+
+/// Extract 512-dimensional vector embedding from image path
+pub fn extract_image_embedding(path: &Path) -> Vec<f32> {
+    let (_analysis, embedding, _decoded_ok) = analyze_and_extract_embedding(path);
+    embedding
 }
 
 #[cfg(test)]

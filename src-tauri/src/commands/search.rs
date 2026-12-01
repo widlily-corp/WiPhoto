@@ -13,7 +13,6 @@ pub struct SearchResult {
 }
 
 /// Perform offline CLIP semantic search for smart albums
-#[tauri::command]
 pub fn search_clip_semantic(query: String, limit: usize) -> Result<Vec<SearchResult>, String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -39,8 +38,17 @@ pub fn search_clip_semantic(query: String, limit: usize) -> Result<Vec<SearchRes
     Ok(search_results)
 }
 
+#[tauri::command(rename = "search_clip_semantic")]
+pub async fn search_clip_semantic_cmd(
+    query: String,
+    limit: usize,
+) -> Result<Vec<SearchResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || search_clip_semantic(query, limit))
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
+}
+
 /// Perform offline CLIP semantic search filtered by similarity threshold (PROJECT.md contract)
-#[tauri::command]
 pub fn search_clip(query: String, threshold: f32) -> Result<Vec<SearchResult>, String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -64,6 +72,13 @@ pub fn search_clip(query: String, threshold: f32) -> Result<Vec<SearchResult>, S
         .collect();
 
     Ok(search_results)
+}
+
+#[tauri::command(rename = "search_clip")]
+pub async fn search_clip_cmd(query: String, threshold: f32) -> Result<Vec<SearchResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || search_clip(query, threshold))
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[cfg(test)]

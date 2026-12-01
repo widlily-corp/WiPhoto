@@ -1,9 +1,25 @@
 use crate::models::image_info::{XmpData, XmpMetadata};
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+
+static XMP_PATH_LOCKS: Lazy<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn get_xmp_lock(xmp_path: &Path) -> Arc<Mutex<()>> {
+    let key = xmp_path.to_string_lossy().replace('\\', "/").to_lowercase();
+    let mut map = XMP_PATH_LOCKS.lock();
+    if map.len() > 8192 {
+        map.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -89,7 +105,7 @@ fn write_file_with_sync(target_path: &Path, content: &str) -> std::io::Result<()
                 file.write_all(content.as_bytes())?;
                 file.sync_all()?;
             }
-            fs::rename(&tmp_path, target_path)?;
+            super::export::atomic_replace_file(&tmp_path, target_path)?;
             Ok(())
         })();
 
@@ -108,50 +124,14 @@ fn write_file_with_sync(target_path: &Path, content: &str) -> std::io::Result<()
     }
 }
 
-/// Read XMP sidecar for an image
-#[tauri::command]
-pub fn read_xmp_sidecar(path: String) -> Result<Option<XmpData>, String> {
-    let xmp_path = Path::new(&path).with_extension("xmp");
-    read_and_parse_xmp_with_retry(&xmp_path)
-}
-
-/// Sync XMP sidecar for an image (PROJECT.md contract)
-#[tauri::command]
-pub fn sync_xmp_sidecar(image_path: String, metadata: XmpMetadata) -> Result<(), String> {
-    let history_entry = metadata.history.last().cloned();
-    write_xmp_sidecar(
-        image_path,
-        metadata.rating,
-        metadata.color_label,
-        metadata.flag_status,
-        metadata.tags,
-        history_entry,
-    )
-}
-
-/// Write XMP sidecar for an image
-#[tauri::command]
-pub fn write_xmp_sidecar(
-    path: String,
+fn format_and_write_xmp(
+    xmp_path: &Path,
     rating: u8,
-    color_label: String,
-    flag_status: String,
-    tags: Vec<String>,
-    history_entry: Option<String>,
+    color_label: &str,
+    flag_status: &str,
+    tags: &[String],
+    history: &[String],
 ) -> Result<(), String> {
-    let xmp_path = Path::new(&path).with_extension("xmp");
-
-    // Read existing history
-    let mut history = Vec::new();
-    if let Some(existing) = read_and_parse_xmp_with_retry(&xmp_path)? {
-        history = existing.history;
-    }
-
-    // Append new history entry
-    if let Some(entry) = history_entry {
-        history.push(entry);
-    }
-
     let tags_xml = if tags.is_empty() {
         String::new()
     } else {
@@ -160,7 +140,7 @@ pub fn write_xmp_sidecar(
             .map(|t| format!("          <rdf:li>{}</rdf:li>\n", xml_escape(t)))
             .collect();
         format!(
-            "      <dc:subject>\n        <rdf:Bag>\n{}\n        </rdf:Bag>\n      </dc:subject>\n",
+            "      <dc:subject>\n        <rdf:Bag>\n{}        </rdf:Bag>\n      </dc:subject>\n",
             items
         )
     };
@@ -173,7 +153,7 @@ pub fn write_xmp_sidecar(
             .map(|h| format!("          <rdf:li>{}</rdf:li>\n", xml_escape(h)))
             .collect();
         format!(
-            "      <xmpMM:History>\n        <rdf:Seq>\n{}\n        </rdf:Seq>\n      </xmpMM:History>\n",
+            "      <xmpMM:History>\n        <rdf:Seq>\n{}        </rdf:Seq>\n      </xmpMM:History>\n",
             items
         )
     };
@@ -193,16 +173,115 @@ pub fn write_xmp_sidecar(
   </rdf:RDF>
 </x:xmpmeta>"#,
         rating = rating,
-        color_label = xml_escape(&color_label),
-        flag_status = xml_escape(&flag_status),
+        color_label = xml_escape(color_label),
+        flag_status = xml_escape(flag_status),
         tags_xml = tags_xml,
         history_xml = history_xml,
     );
 
-    write_file_with_sync(&xmp_path, &xmp_content).map_err(|e| format!("Write error: {}", e))
+    write_file_with_sync(xmp_path, &xmp_content).map_err(|e| format!("Write error: {}", e))
 }
 
-/// Parse XMP content string into XmpData using roxmltree
+/// Read XMP sidecar for an image
+pub fn read_xmp_sidecar(path: String) -> Result<Option<XmpData>, String> {
+    let xmp_path = Path::new(&path).with_extension("xmp");
+    let lock = get_xmp_lock(&xmp_path);
+    let _guard = lock.lock();
+    read_and_parse_xmp_with_retry(&xmp_path)
+}
+
+#[tauri::command(rename = "read_xmp_sidecar")]
+pub async fn read_xmp_sidecar_cmd(path: String) -> Result<Option<XmpData>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_xmp_sidecar(path))
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
+}
+
+/// Sync XMP sidecar for an image (PROJECT.md contract)
+pub fn sync_xmp_sidecar(image_path: String, metadata: XmpMetadata) -> Result<(), String> {
+    let xmp_path = Path::new(&image_path).with_extension("xmp");
+    let lock = get_xmp_lock(&xmp_path);
+    let _guard = lock.lock();
+
+    let history = if metadata.history.is_empty() {
+        read_and_parse_xmp_with_retry(&xmp_path)?
+            .map(|d| d.history)
+            .unwrap_or_default()
+    } else {
+        metadata.history
+    };
+
+    format_and_write_xmp(
+        &xmp_path,
+        metadata.rating,
+        &metadata.color_label,
+        &metadata.flag_status,
+        &metadata.tags,
+        &history,
+    )
+}
+
+#[tauri::command(rename = "sync_xmp_sidecar")]
+pub async fn sync_xmp_sidecar_cmd(
+    image_path: String,
+    metadata: XmpMetadata,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || sync_xmp_sidecar(image_path, metadata))
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
+}
+
+/// Write XMP sidecar for an image
+pub fn write_xmp_sidecar(
+    path: String,
+    rating: u8,
+    color_label: String,
+    flag_status: String,
+    tags: Vec<String>,
+    history_entry: Option<String>,
+) -> Result<(), String> {
+    let xmp_path = Path::new(&path).with_extension("xmp");
+    let lock = get_xmp_lock(&xmp_path);
+    let _guard = lock.lock();
+
+    // Read existing history under per-path lock
+    let mut history = Vec::new();
+    if let Some(existing) = read_and_parse_xmp_with_retry(&xmp_path)? {
+        history = existing.history;
+    }
+
+    // Append new history entry
+    if let Some(entry) = history_entry {
+        history.push(entry);
+    }
+
+    format_and_write_xmp(
+        &xmp_path,
+        rating,
+        &color_label,
+        &flag_status,
+        &tags,
+        &history,
+    )
+}
+
+#[tauri::command(rename = "write_xmp_sidecar")]
+pub async fn write_xmp_sidecar_cmd(
+    path: String,
+    rating: u8,
+    color_label: String,
+    flag_status: String,
+    tags: Vec<String>,
+    history_entry: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        write_xmp_sidecar(path, rating, color_label, flag_status, tags, history_entry)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
+}
+
+/// Parse XMP content string into XmpData using roxmltree across all Description nodes
 pub fn parse_xmp_content(content: &str) -> Option<XmpData> {
     let doc = roxmltree::Document::parse(content).ok()?;
 
@@ -214,16 +293,16 @@ pub fn parse_xmp_content(content: &str) -> Option<XmpData> {
         history: vec![],
     };
 
-    if let Some(desc_node) = doc.descendants().find(|n| n.has_tag_name("Description")) {
+    for desc_node in doc.descendants().filter(|n| n.has_tag_name("Description")) {
         for attr in desc_node.attributes() {
             match attr.name() {
-                "Rating" => {
+                "Rating" if data.rating == 0 => {
                     data.rating = attr.value().parse().unwrap_or(0);
                 }
-                "Label" => {
+                "Label" if data.color_label.is_empty() => {
                     data.color_label = attr.value().to_string();
                 }
-                "FlagStatus" => {
+                "FlagStatus" if data.flag_status.is_empty() => {
                     data.flag_status = attr.value().to_string();
                 }
                 _ => {}
@@ -255,18 +334,27 @@ pub fn parse_xmp_content(content: &str) -> Option<XmpData> {
             }
         }
 
-        if let Some(subject_node) = desc_node.descendants().find(|n| n.has_tag_name("subject")) {
+        for subject_node in desc_node
+            .descendants()
+            .filter(|n| n.has_tag_name("subject"))
+        {
             for li in subject_node.descendants().filter(|n| n.has_tag_name("li")) {
                 if let Some(text) = li.text() {
                     let t = text.trim();
                     if !t.is_empty() {
-                        data.tags.push(t.to_string());
+                        let t_owned = t.to_string();
+                        if !data.tags.contains(&t_owned) {
+                            data.tags.push(t_owned);
+                        }
                     }
                 }
             }
         }
 
-        if let Some(history_node) = desc_node.descendants().find(|n| n.has_tag_name("History")) {
+        for history_node in desc_node
+            .descendants()
+            .filter(|n| n.has_tag_name("History"))
+        {
             for li in history_node.descendants().filter(|n| n.has_tag_name("li")) {
                 if let Some(text) = li.text() {
                     let t = text.trim();
