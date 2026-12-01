@@ -36,16 +36,33 @@ function renderMarkdown(markdown) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
 
+  // Protect code blocks and inline code before inline formatting
+  const placeholders = [];
+  const hold = (snippet) => {
+    const token = `@@WIPHOTOMD${placeholders.length}@@`;
+    placeholders.push(snippet);
+    return token;
+  };
+
   // Code blocks ```code```
   html = html.replace(/```([\s\S]*?)```/g, (match, code) => {
-    return `<pre><code>${code.trim()}</code></pre>`;
+    return hold(`<pre><code>${code.trim()}</code></pre>`);
   });
 
   // Inline code `code`
-  html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+  html = html.replace(/`([^`]+)`/g, (match, code) => {
+    return hold(`<code>${code}</code>`);
+  });
 
-  // Links [text](url)
-  html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  // Links [text](url) - validate URL scheme & escape quotes, protect URLs from _italic_
+  html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (match, label, rawUrl) => {
+    const trimmed = rawUrl.trim();
+    if (!/^https?:\/\/\S+$/i.test(trimmed)) {
+      return label;
+    }
+    const safeUrl = trimmed.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    return hold(`<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+  });
 
   // Headers (# H1, ## H2, ### H3)
   html = html.replace(/^### (.*$)/gim, '<h3>$1</h3>');
@@ -97,6 +114,9 @@ function renderMarkdown(markdown) {
     }
     return `<p>${block.replace(/\n/g, '<br>')}</p>`;
   }).filter(Boolean).join('\n');
+
+  // Restore protected snippets (code blocks, inline code, links)
+  html = html.replace(/@@WIPHOTOMD(\d+)@@/g, (_, idx) => placeholders[Number(idx)] || '');
 
   return html;
 }
@@ -181,6 +201,7 @@ let currentUpdaterState = UPDATER_STATES.IDLE;
 let downloadedBytes = 0;
 let totalBytes = 0;
 let activeUpdateObject = null;
+let initializedDocument = null;
 
 function getUpdaterState() {
   return currentUpdaterState;
@@ -380,7 +401,13 @@ const UpdaterAPI = {
       return { success: true, available: false };
     } catch (err) {
       const classified = classifyError(err);
-      setUpdaterState(UPDATER_STATES.ERROR, { error: err, classified });
+      const modalVisible = typeof document !== 'undefined' &&
+        !document.getElementById('modal-updater')?.classList.contains('hidden');
+      if (isManual || modalVisible) {
+        setUpdaterState(UPDATER_STATES.ERROR, { error: err, classified });
+      } else {
+        setUpdaterState(UPDATER_STATES.IDLE);
+      }
       if (typeof Logger !== 'undefined') {
         Logger.error('Updater', 'Failed to check for updates', err);
       } else {
@@ -572,13 +599,22 @@ function hideUpdateModal() {
  * Initializes Updater UI button handlers for "Update Now" ("Обновить сейчас") and "Postpone" ("Отложить").
  */
 function initUpdaterUI() {
+  if (typeof document !== 'undefined') {
+    if (initializedDocument === document) return;
+    initializedDocument = document;
+  }
+
   const btnInstall = typeof document !== 'undefined' ? document.getElementById('btn-updater-install') : null;
   const btnPostpone = typeof document !== 'undefined' ? document.getElementById('btn-updater-postpone') : null;
   const closeBtns = typeof document !== 'undefined' ? document.querySelectorAll('[data-close="modal-updater"]') : [];
 
   if (btnInstall) {
     btnInstall.addEventListener('click', async () => {
-      if (currentUpdaterState === UPDATER_STATES.DOWNLOADING || currentUpdaterState === UPDATER_STATES.VERIFYING) {
+      if (
+        currentUpdaterState === UPDATER_STATES.DOWNLOADING ||
+        currentUpdaterState === UPDATER_STATES.VERIFYING ||
+        currentUpdaterState === UPDATER_STATES.RESTARTING
+      ) {
         return;
       }
       setUpdaterState(UPDATER_STATES.DOWNLOADING);
@@ -615,7 +651,12 @@ function initUpdaterUI() {
       if (evt.key === 'Escape' || evt.code === 'Escape') {
         const modal = document.getElementById('modal-updater');
         if (modal && !modal.classList.contains('hidden')) {
-          if (currentUpdaterState !== UPDATER_STATES.DOWNLOADING && currentUpdaterState !== UPDATER_STATES.VERIFYING) {
+          evt.stopPropagation?.();
+          if (
+            currentUpdaterState !== UPDATER_STATES.DOWNLOADING &&
+            currentUpdaterState !== UPDATER_STATES.VERIFYING &&
+            currentUpdaterState !== UPDATER_STATES.RESTARTING
+          ) {
             hideUpdateModal();
           }
         }

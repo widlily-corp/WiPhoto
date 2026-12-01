@@ -4,13 +4,80 @@ const CompareMode = (() => {
   let rightIndex = -1;
   let activePane = 'right'; // 'left' or 'right'
   let isInitialized = false;
-  
+  let updateSeq = 0;
+
   let zoomScale = 1;
   let panX = 0;
   let panY = 0;
   let isPanning = false;
   let startPanX = 0;
   let startPanY = 0;
+  let panRafId = null;
+  let isPanListenersAttached = false;
+
+  function attachPanListeners() {
+    if (isPanListenersAttached) return;
+    isPanListenersAttached = true;
+    document.addEventListener('mousemove', handlePanning);
+    document.addEventListener('mouseup', stopPanning);
+  }
+
+  function detachPanListeners() {
+    if (!isPanListenersAttached) return;
+    isPanListenersAttached = false;
+    document.removeEventListener('mousemove', handlePanning);
+    document.removeEventListener('mouseup', stopPanning);
+  }
+
+  function persistCompareMetadata(img) {
+    if (!img) return;
+    if (typeof API !== 'undefined') {
+      if (typeof API.updatePhotoMetadata === 'function') {
+        API.updatePhotoMetadata(img.path, img.rating, img.color_label || '', img.flag_status || '', img.tags || []).catch(() => {});
+      }
+      if (typeof API.writeXmpSidecar === 'function') {
+        API.writeXmpSidecar(img.path, img.rating, img.color_label || '', img.flag_status || '', img.tags || [])
+          .catch(() => {});
+      }
+    }
+    if (typeof Gallery !== 'undefined' && typeof Gallery.getAllImages === 'function') {
+      const target = Gallery.getAllImages().find(i => i.path === img.path);
+      if (target && target !== img) {
+        target.rating = img.rating;
+        target.flag_status = img.flag_status;
+      }
+      if (typeof Gallery.applyFilters === 'function') {
+        Gallery.applyFilters();
+      }
+    }
+  }
+
+  function renderPaneInfo(infoEl, img) {
+    if (!infoEl || !img) return;
+    infoEl.textContent = '';
+    const nameEl = document.createElement('strong');
+    nameEl.textContent = img.filename || '';
+    infoEl.appendChild(nameEl);
+    infoEl.appendChild(document.createElement('br'));
+    const ratingStr = img.rating > 0 ? '★'.repeat(img.rating) : 'No Rating';
+    infoEl.appendChild(document.createTextNode(`${img.camera_model || 'Unknown Camera'} • ${ratingStr}`));
+  }
+
+  async function loadCompareImage(el, img, seq) {
+    if (!el || !img) return;
+    const fallbackUrl = Utils.assetUrl(img.thumbnail || img.path);
+    if (typeof API !== 'undefined' && typeof API.loadFullImage === 'function' && !img.is_video) {
+      try {
+        const fullPath = await API.loadFullImage(img.path, 3000);
+        if (seq !== updateSeq) return;
+        el.src = Utils.assetUrl(fullPath);
+        return;
+      } catch (_err) {
+        if (seq !== updateSeq) return;
+      }
+    }
+    el.src = fallbackUrl;
+  }
 
   function init() {
     if (isInitialized) return;
@@ -18,10 +85,13 @@ const CompareMode = (() => {
 
     const viewer = document.getElementById('compare-viewer');
     if (!viewer) return;
-    
+
     viewer.addEventListener('keydown', (e) => {
+      const noMod = !e.ctrlKey && !e.altKey && !e.metaKey;
       switch (e.key) {
         case 'Escape':
+          e.preventDefault();
+          e.stopPropagation();
           close();
           break;
         case 'Tab':
@@ -31,6 +101,7 @@ const CompareMode = (() => {
           break;
         case 's':
         case 'S': {
+          if (!noMod) break;
           e.preventDefault();
           const tmp = leftIndex;
           leftIndex = rightIndex;
@@ -48,6 +119,7 @@ const CompareMode = (() => {
           next(e.shiftKey || activePane === 'left');
           break;
         case '0':
+          if (!noMod) break;
           e.preventDefault();
           resetZoom();
           break;
@@ -55,11 +127,7 @@ const CompareMode = (() => {
         case '=':
           e.preventDefault();
           zoomScale = Math.min(8, zoomScale * 1.25);
-          const leftPane = document.getElementById('compare-left-img')?.parentElement;
-    const rightPane = document.getElementById('compare-right-img')?.parentElement;
-    if (leftPane) leftPane.classList.toggle('is-active', activePane === 'left');
-    if (rightPane) rightPane.classList.toggle('is-active', activePane === 'right');
-    updateTransform();
+          updateTransform();
           break;
         case '-':
           e.preventDefault();
@@ -72,12 +140,13 @@ const CompareMode = (() => {
         case '3':
         case '4':
         case '5': {
+          if (!noMod) break;
           const activeImg = activePane === 'left' ? images[leftIndex] : images[rightIndex];
           if (activeImg) {
             e.preventDefault();
             const rating = parseInt(e.key, 10);
             activeImg.rating = rating;
-            if (typeof API !== 'undefined') API.saveRating(activeImg.path, rating).catch(() => {});
+            persistCompareMetadata(activeImg);
             Utils.toast(`Рейтинг: ${rating}★ (${activePane === 'left' ? 'Слева' : 'Справа'})`, 'info');
             updateUI();
           }
@@ -89,12 +158,13 @@ const CompareMode = (() => {
         case 'X':
         case 'u':
         case 'U': {
+          if (!noMod) break;
           const activeImg = activePane === 'left' ? images[leftIndex] : images[rightIndex];
           if (activeImg) {
             e.preventDefault();
             const flag = e.key.toLowerCase() === 'p' ? 'picked' : (e.key.toLowerCase() === 'x' ? 'rejected' : '');
             activeImg.flag_status = flag;
-            if (typeof API !== 'undefined') API.saveFlag(activeImg.path, flag).catch(() => {});
+            persistCompareMetadata(activeImg);
             const flagName = flag === 'picked' ? 'Выбранные' : (flag === 'rejected' ? 'Отклонённые' : 'снят');
             Utils.toast(`Флаг: ${flagName} (${activePane === 'left' ? 'Слева' : 'Справа'})`, 'info');
             updateUI();
@@ -113,66 +183,79 @@ const CompareMode = (() => {
       activePane = 'right';
       updateUI();
     });
-    
+
     // Zoom/Pan
     viewer.addEventListener('wheel', handleWheelZoom, { passive: false });
     viewer.addEventListener('mousedown', startPanning);
-    document.addEventListener('mousemove', handlePanning);
-    document.addEventListener('mouseup', stopPanning);
 
     document.getElementById('compare-close')?.addEventListener('click', close);
   }
 
   function open(imgList, leftPath, rightPath) {
-    images = imgList;
+    images = Array.isArray(imgList) ? imgList.slice() : [];
     leftIndex = images.findIndex(i => i.path === leftPath);
     rightIndex = images.findIndex(i => i.path === rightPath);
-    
+
     if (leftIndex < 0) leftIndex = 0;
-    if (rightIndex < 0) rightIndex = Math.min(1, images.length - 1);
-    
+    if (rightIndex < 0) rightIndex = Math.min(1, Math.max(0, images.length - 1));
+
     const fsv = document.getElementById('fullscreen-viewer');
     if (fsv) fsv.classList.add('hidden');
-    
+
     const viewer = document.getElementById('compare-viewer');
     if (viewer) {
       viewer.classList.remove('hidden');
       viewer.setAttribute('tabindex', '0');
       viewer.focus();
     }
-    
+
     resetZoom();
     updateUI();
   }
 
   function close() {
+    updateSeq++;
+    if (panRafId !== null) {
+      cancelAnimationFrame(panRafId);
+      panRafId = null;
+    }
+    stopPanning();
+    detachPanListeners();
+
     const viewer = document.getElementById('compare-viewer');
-    if (viewer) viewer.classList.add('hidden');
+    if (viewer) {
+      viewer.classList.add('hidden');
+      viewer.style.cursor = '';
+    }
+    const leftEl = document.getElementById('compare-left-img');
+    const rightEl = document.getElementById('compare-right-img');
+    if (leftEl) leftEl.removeAttribute('src');
+    if (rightEl) rightEl.removeAttribute('src');
     resetZoom();
   }
 
   function updateUI() {
+    const seq = ++updateSeq;
     const leftImg = images[leftIndex];
     const rightImg = images[rightIndex];
-    
+
     const leftEl = document.getElementById('compare-left-img');
     const rightEl = document.getElementById('compare-right-img');
-    
+
+    const leftPane = leftEl?.parentElement;
+    const rightPane = rightEl?.parentElement;
+    if (leftPane) leftPane.classList.toggle('is-active', activePane === 'left');
+    if (rightPane) rightPane.classList.toggle('is-active', activePane === 'right');
+
     if (leftImg && leftEl) {
-      leftEl.src = Utils.assetUrl(leftImg.thumbnail || leftImg.path);
-      const infoLeft = document.getElementById('compare-left-info');
-      if (infoLeft) {
-        infoLeft.innerHTML = `<strong>${leftImg.filename}</strong><br/>${leftImg.camera_model || 'Unknown Camera'} • ${leftImg.rating > 0 ? '★'.repeat(leftImg.rating) : 'No Rating'}`;
-      }
+      renderPaneInfo(document.getElementById('compare-left-info'), leftImg);
+      loadCompareImage(leftEl, leftImg, seq);
     }
     if (rightImg && rightEl) {
-      rightEl.src = Utils.assetUrl(rightImg.thumbnail || rightImg.path);
-      const infoRight = document.getElementById('compare-right-info');
-      if (infoRight) {
-        infoRight.innerHTML = `<strong>${rightImg.filename}</strong><br/>${rightImg.camera_model || 'Unknown Camera'} • ${rightImg.rating > 0 ? '★'.repeat(rightImg.rating) : 'No Rating'}`;
-      }
+      renderPaneInfo(document.getElementById('compare-right-info'), rightImg);
+      loadCompareImage(rightEl, rightImg, seq);
     }
-    
+
     updateTransform();
   }
 
@@ -212,20 +295,30 @@ const CompareMode = (() => {
     isPanning = true;
     startPanX = e.clientX - panX;
     startPanY = e.clientY - panY;
-    document.getElementById('compare-viewer').style.cursor = 'grabbing';
+    attachPanListeners();
+    const viewer = document.getElementById('compare-viewer');
+    if (viewer) viewer.style.cursor = 'grabbing';
   }
 
   function handlePanning(e) {
     if (!isPanning) return;
     panX = e.clientX - startPanX;
     panY = e.clientY - startPanY;
-    updateTransform();
+    if (panRafId === null) {
+      panRafId = requestAnimationFrame(() => {
+        panRafId = null;
+        updateTransform();
+      });
+    }
   }
 
   function stopPanning() {
     if (isPanning) {
       isPanning = false;
-      document.getElementById('compare-viewer').style.cursor = zoomScale > 1 ? 'grab' : 'default';
+      detachPanListeners();
+      const viewer = document.getElementById('compare-viewer');
+      if (viewer) viewer.style.cursor = zoomScale > 1 ? 'grab' : '';
+      updateTransform();
     }
   }
 
@@ -233,6 +326,8 @@ const CompareMode = (() => {
     zoomScale = 1;
     panX = 0;
     panY = 0;
+    const viewer = document.getElementById('compare-viewer');
+    if (viewer) viewer.style.cursor = '';
     updateTransform();
   }
 
@@ -240,14 +335,14 @@ const CompareMode = (() => {
     const transformStr = `translate(${panX}px, ${panY}px) scale(${zoomScale})`;
     const leftEl = document.getElementById('compare-left-img');
     const rightEl = document.getElementById('compare-right-img');
-    
+
     if (leftEl) {
       leftEl.style.transform = transformStr;
-      leftEl.parentElement.style.cursor = zoomScale > 1 ? 'grab' : 'default';
+      leftEl.parentElement.style.cursor = zoomScale > 1 ? (isPanning ? 'grabbing' : 'grab') : 'pointer';
     }
     if (rightEl) {
       rightEl.style.transform = transformStr;
-      rightEl.parentElement.style.cursor = zoomScale > 1 ? 'grab' : 'default';
+      rightEl.parentElement.style.cursor = zoomScale > 1 ? (isPanning ? 'grabbing' : 'grab') : 'pointer';
     }
   }
 

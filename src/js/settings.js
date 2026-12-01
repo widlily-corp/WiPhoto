@@ -1,16 +1,48 @@
 // ═══ Settings & Modals Module ═══
 
 const Settings = (() => {
+  let isInitialized = false;
   let currentSettings = null;
+  let dupSearchToken = 0;
+  let dupResultTimer = null;
+  let activeDupUnlisten = null;
+
+  function cancelDuplicateSearch() {
+    dupSearchToken++;
+    clearTimeout(dupResultTimer);
+    dupResultTimer = null;
+    if (activeDupUnlisten) {
+      try {
+        activeDupUnlisten();
+      } catch (_err) {
+        // Ignore unlisten errors
+      }
+      activeDupUnlisten = null;
+    }
+    const startBtn = document.getElementById('btn-start-dup-search');
+    if (startBtn) startBtn.removeAttribute('disabled');
+  }
 
   function init() {
+    if (isInitialized) return;
+    isInitialized = true;
+
     // ─── Modal Close Helpers ───
     document.querySelectorAll('.modal-close, .modal-overlay').forEach(el => {
       el.addEventListener('click', (e) => {
         const modal = e.target.closest('.modal');
-        if (modal) {
-          modal.classList.add('hidden');
+        if (!modal || modal.id === 'modal-updater') return;
+        if (modal.id === 'modal-duplicates') {
+          cancelDuplicateSearch();
         }
+        modal.classList.add('hidden');
+      });
+    });
+
+    document.querySelectorAll('[data-close="modal-duplicates"]').forEach(el => {
+      el.addEventListener('click', () => {
+        cancelDuplicateSearch();
+        document.getElementById('modal-duplicates')?.classList.add('hidden');
       });
     });
 
@@ -99,12 +131,17 @@ const Settings = (() => {
       const sharpnessCheckbox = document.getElementById('setting-sharpness');
       const hammingInput = document.getElementById('setting-hamming');
 
+      const rawWorkers = parseInt(workersInput?.value || '4', 10);
+      const workerCount = Number.isFinite(rawWorkers) ? Math.min(16, Math.max(1, rawWorkers)) : 4;
+      const rawHamming = parseInt(hammingInput?.value || '5', 10);
+      const hammingThreshold = Number.isFinite(rawHamming) ? Math.min(20, Math.max(1, rawHamming)) : 5;
+
       const newSettings = {
         ...currentSettings,
-        worker_count: parseInt(workersInput?.value || '4'),
+        worker_count: workerCount,
         raw_quality: rawQualitySelect?.value || 'half',
         calculate_sharpness: sharpnessCheckbox ? sharpnessCheckbox.checked : true,
-        hamming_threshold: parseInt(hammingInput?.value || '5'),
+        hamming_threshold: hammingThreshold,
       };
 
       await API.saveSettings(newSettings);
@@ -180,12 +217,16 @@ const Settings = (() => {
       return;
     }
 
+    cancelDuplicateSearch();
+    const searchId = ++dupSearchToken;
+
     const startBtn = document.getElementById('btn-start-dup-search');
     const progressEl = document.getElementById('dup-progress');
     const resultsEl = document.getElementById('dup-results');
     const progressFill = document.getElementById('dup-progress-fill');
     const statusText = document.getElementById('dup-status');
 
+    let unlisten = null;
     try {
       startBtn?.setAttribute('disabled', 'true');
       if (progressEl) progressEl.classList.remove('hidden');
@@ -195,27 +236,31 @@ const Settings = (() => {
 
       // Load settings to get hamming threshold
       const settings = currentSettings || await API.loadSettings();
+      if (searchId !== dupSearchToken) return;
       const threshold = settings.hamming_threshold;
 
       // Select method
       const methodRadio = document.querySelector('input[name="dup-method"]:checked');
       const method = methodRadio ? methodRadio.value : 'phash';
 
-      let unlisten = null;
       if (typeof API.onDupProgress === 'function') {
         unlisten = await API.onDupProgress((payload) => {
-          const percent = Math.round((payload.current / payload.total) * 100);
+          if (searchId !== dupSearchToken) return;
+          const percent = payload.total > 0 ? Math.round((payload.current / payload.total) * 100) : 0;
           if (progressFill) progressFill.style.width = `${percent}%`;
           if (statusText) statusText.textContent = `Сравнение хэшей: ${payload.current} / ${payload.total} (${percent}%)`;
         });
+        if (searchId !== dupSearchToken) {
+          unlisten?.();
+          unlisten = null;
+          return;
+        }
+        activeDupUnlisten = unlisten;
       }
 
       const paths = images.map(i => i.path);
       const groups = await API.findDuplicates(paths, method, threshold);
-
-      if (unlisten) {
-        unlisten();
-      }
+      if (searchId !== dupSearchToken) return;
 
       if (progressFill) progressFill.style.width = '90%';
       if (statusText) statusText.textContent = 'Обработка результатов...';
@@ -229,7 +274,8 @@ const Settings = (() => {
 
       // Load stats from backend
       const stats = await API.getDuplicateStats(groups);
-      
+      if (searchId !== dupSearchToken) return;
+
       if (progressFill) progressFill.style.width = '100%';
       if (statusText) statusText.textContent = 'Готово!';
 
@@ -239,18 +285,23 @@ const Settings = (() => {
       // Show stats summary
       const statsEl = document.getElementById('dup-stats');
       if (statsEl) {
+        const savingsMb = Number(stats.potential_savings_mb || 0).toFixed(2);
         statsEl.innerHTML = `
-          <div>Найдено групп дубликатов: <strong>${stats.total_groups}</strong></div>
-          <div>Всего копий: <strong>${stats.total_duplicates}</strong></div>
-          <div>Возможная экономия места: <strong>${stats.potential_savings_mb.toFixed(2)} МБ</strong></div>
+          <div>Найдено групп дубликатов: <strong>${Number(stats.total_groups) || 0}</strong></div>
+          <div>Всего копий: <strong>${Number(stats.total_duplicates) || 0}</strong></div>
+          <div>Возможная экономия места: <strong>${savingsMb} МБ</strong></div>
         `;
       }
 
       if (resultsEl) resultsEl.classList.remove('hidden');
-      
-      // Delay closing or transition to duplicates filter
-      setTimeout(() => {
-        document.getElementById('modal-duplicates')?.classList.add('hidden');
+
+      // Delay closing and transition to duplicates filter if modal is still open
+      dupResultTimer = setTimeout(() => {
+        dupResultTimer = null;
+        if (searchId !== dupSearchToken) return;
+        const dupModal = document.getElementById('modal-duplicates');
+        if (!dupModal || dupModal.classList.contains('hidden')) return;
+        dupModal.classList.add('hidden');
         // Switch gallery filter to duplicates
         const dupFilterBtn = document.querySelector('.filter-btn[data-filter="duplicates"]');
         if (dupFilterBtn) {
@@ -260,13 +311,27 @@ const Settings = (() => {
       }, 1500);
 
     } catch (err) {
+      if (searchId !== dupSearchToken) return;
       Utils.toast(`Ошибка поиска дубликатов: ${err}`, 'error');
       if (progressEl) progressEl.classList.add('hidden');
-      startBtn?.removeAttribute('disabled');
+    } finally {
+      if (unlisten) {
+        try {
+          unlisten();
+        } catch (_err) {
+          // Ignore unlisten errors
+        }
+        if (activeDupUnlisten === unlisten) {
+          activeDupUnlisten = null;
+        }
+      }
+      if (searchId === dupSearchToken) {
+        startBtn?.removeAttribute('disabled');
+      }
     }
   }
 
-  return { init, open, save, showAbout, showDuplicateFinder };
+  return { init, open, save, showAbout, showDuplicateFinder, cancelDuplicateSearch };
 })();
 
 window.Settings = Settings;

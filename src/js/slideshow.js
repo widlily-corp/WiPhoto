@@ -1,10 +1,13 @@
 // ═══ Slideshow Module ═══
 
 const Slideshow = (() => {
+  let isInitialized = false;
+  let isActive = false;
   let images = [];
   let currentIndex = -1;
   let isPlaying = false;
   let timerId = null;
+  let slideRequestId = 0;
   const slideInterval = 4000; // 4 seconds per slide
 
   const overlay = () => document.getElementById('slideshow-overlay');
@@ -12,6 +15,8 @@ const Slideshow = (() => {
   const pauseBtn = () => document.getElementById('slideshow-pause');
 
   function init() {
+    if (isInitialized) return;
+    isInitialized = true;
     document.getElementById('slideshow-prev')?.addEventListener('click', prev);
     document.getElementById('slideshow-pause')?.addEventListener('click', togglePlay);
     document.getElementById('slideshow-next')?.addEventListener('click', next);
@@ -19,6 +24,10 @@ const Slideshow = (() => {
   }
 
   function start() {
+    if (isActive) {
+      stop();
+    }
+
     // Gather non-video images from current gallery view
     images = Gallery.getFilteredImages().filter(img => !img.is_video);
     if (images.length === 0) {
@@ -26,7 +35,8 @@ const Slideshow = (() => {
       return;
     }
 
-    // Determine start index based on selection
+    // Reset index and determine start index based on selection
+    currentIndex = -1;
     const selected = Gallery.getSelectedImages().filter(img => !img.is_video);
     if (selected.length > 0) {
       currentIndex = images.findIndex(img => img.path === selected[0].path);
@@ -36,7 +46,8 @@ const Slideshow = (() => {
     }
 
     // Show overlay
-    overlay().classList.remove('hidden');
+    isActive = true;
+    overlay()?.classList.remove('hidden');
     isPlaying = true;
     updatePauseButton();
 
@@ -51,10 +62,14 @@ const Slideshow = (() => {
   }
 
   function stop() {
+    isActive = false;
     isPlaying = false;
+    slideRequestId++;
     stopTimer();
-    overlay().classList.add('hidden');
-    
+    overlay()?.classList.add('hidden');
+    const img = imageEl();
+    if (img) img.removeAttribute('src');
+
     // Clean up key listeners
     window.removeEventListener('keydown', handleSlideshowKeys);
   }
@@ -85,7 +100,8 @@ const Slideshow = (() => {
   }
 
   async function showSlide() {
-    if (currentIndex < 0 || currentIndex >= images.length) return;
+    if (!isActive || currentIndex < 0 || currentIndex >= images.length) return;
+    const reqId = ++slideRequestId;
     const imgInfo = images[currentIndex];
     const img = imageEl();
     if (!img) return;
@@ -95,19 +111,27 @@ const Slideshow = (() => {
 
     try {
       const fullPath = await API.loadFullImage(imgInfo.path, 2500);
+      if (!isActive || reqId !== slideRequestId) return;
       const src = Utils.assetUrl(fullPath);
-      
+
       // Update image source once loaded
       const tempImg = new Image();
       tempImg.onload = () => {
+        if (!isActive || reqId !== slideRequestId) return;
         img.src = src;
         img.style.opacity = '1';
       };
+      tempImg.onerror = () => {
+        if (!isActive || reqId !== slideRequestId) return;
+        Logger.error('Slideshow', `Failed to decode slide at ${imgInfo.path}`);
+        img.removeAttribute('src');
+        img.style.opacity = '0.3';
+      };
       tempImg.src = src;
-      
     } catch (err) {
+      if (!isActive || reqId !== slideRequestId) return;
       Logger.error('Slideshow', `Failed to load slide at ${imgInfo.path}`, err);
-      img.src = '';
+      img.removeAttribute('src');
       img.style.opacity = '0.3'; // Dimmed fallback
     }
   }
@@ -136,7 +160,8 @@ const Slideshow = (() => {
   }
 
   function handleSlideshowKeys(e) {
-    if (overlay().classList.contains('hidden')) return;
+    const ov = overlay();
+    if (!ov || ov.classList.contains('hidden')) return;
 
     switch (e.key) {
       case ' ':
@@ -153,6 +178,7 @@ const Slideshow = (() => {
         break;
       case 'Escape':
         e.preventDefault();
+        e.stopPropagation();
         stop();
         break;
     }

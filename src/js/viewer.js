@@ -4,7 +4,10 @@ const Viewer = (() => {
   let isInitialized = false;
   let currentIndex = -1;
   let images = [];
-  const preloadCache = new Map(); // path -> base64 URL
+  const preloadCache = new Map(); // path -> asset URL
+  let showRequestId = 0;
+  let isDeleteConfirmOpen = false;
+  let previousFocusedElement = null;
 
   // Zoom & Pan state
   let zoomScale = 1;
@@ -14,6 +17,41 @@ const Viewer = (() => {
   let startPanX = 0;
   let startPanY = 0;
   let histogramTimer = null;
+  let panRafId = null;
+  let isPanListenersAttached = false;
+  let lastIsZoomedOne = true;
+
+  // Cached DOM / offscreen histogram buffers
+  let zoomBtnsCache = null;
+  let zoomFitBtnCache = null;
+  let sampleCanvas = null;
+  let sampleCtx = null;
+  const rHist = new Uint32Array(256);
+  const gHist = new Uint32Array(256);
+  const bHist = new Uint32Array(256);
+  const lHist = new Uint32Array(256);
+
+  function getZoomButtons() {
+    if (!zoomBtnsCache) {
+      zoomBtnsCache = Array.from(document.querySelectorAll('.viewer-zoom-btn'));
+      zoomFitBtnCache = document.getElementById('viewer-zoom-fit');
+    }
+    return zoomBtnsCache;
+  }
+
+  function attachPanListeners() {
+    if (isPanListenersAttached) return;
+    isPanListenersAttached = true;
+    document.addEventListener('mousemove', handlePanning);
+    document.addEventListener('mouseup', stopPanning);
+  }
+
+  function detachPanListeners() {
+    if (!isPanListenersAttached) return;
+    isPanListenersAttached = false;
+    document.removeEventListener('mousemove', handlePanning);
+    document.removeEventListener('mouseup', stopPanning);
+  }
 
   function init() {
     if (isInitialized) return;
@@ -29,11 +67,16 @@ const Viewer = (() => {
 
     const viewer = document.getElementById('fullscreen-viewer');
     viewer?.addEventListener('keydown', (e) => {
+      const noMod = !e.ctrlKey && !e.altKey && !e.metaKey;
       switch (e.key) {
         case 'Escape':
+          e.preventDefault();
+          e.stopPropagation();
           close();
           break;
         case 'ArrowLeft':
+          if (isDeleteConfirmOpen) return;
+          e.preventDefault();
           if (e.ctrlKey || e.altKey || e.shiftKey) {
             goTo(Math.max(0, currentIndex - 5));
           } else {
@@ -41,6 +84,8 @@ const Viewer = (() => {
           }
           break;
         case 'ArrowRight':
+          if (isDeleteConfirmOpen) return;
+          e.preventDefault();
           if (e.ctrlKey || e.altKey || e.shiftKey) {
             goTo(Math.min(images.length - 1, currentIndex + 5));
           } else {
@@ -48,9 +93,13 @@ const Viewer = (() => {
           }
           break;
         case 'Home':
+          if (isDeleteConfirmOpen) return;
+          e.preventDefault();
           goTo(0);
           break;
         case 'End':
+          if (isDeleteConfirmOpen) return;
+          e.preventDefault();
           goTo(images.length - 1);
           break;
         case ' ':
@@ -64,25 +113,32 @@ const Viewer = (() => {
         }
         case 'f':
         case 'F':
-          e.preventDefault();
-          if (e.shiftKey) {
-            if (typeof Filmstrip !== 'undefined') Filmstrip.toggle();
-          } else {
-            toggleInfoOverlay();
+          if (!e.ctrlKey && !e.altKey && !e.metaKey) {
+            e.preventDefault();
+            if (e.shiftKey) {
+              if (typeof Filmstrip !== 'undefined') Filmstrip.toggle();
+            } else {
+              toggleInfoOverlay();
+            }
           }
           break;
         case 't':
         case 'T':
-          e.preventDefault();
-          if (typeof Filmstrip !== 'undefined') Filmstrip.toggle();
+          if (noMod) {
+            e.preventDefault();
+            if (typeof Filmstrip !== 'undefined') Filmstrip.toggle();
+          }
           break;
         case 'i':
         case 'I':
-          e.preventDefault();
-          toggleInfoOverlay();
+          if (noMod) {
+            e.preventDefault();
+            toggleInfoOverlay();
+          }
           break;
         case 'e':
         case 'E': {
+          if (!noMod) break;
           const currentImg = images[currentIndex];
           if (currentImg && !currentImg.is_video) {
             e.preventDefault();
@@ -92,27 +148,39 @@ const Viewer = (() => {
           break;
         }
         case 'Delete': {
+          if (isDeleteConfirmOpen) return;
           const currentImg = images[currentIndex];
           if (currentImg) {
             e.preventDefault();
-            API.askConfirm(`Удалить "${currentImg.filename}" в корзину WiPhoto?`).then(async (ok) => {
-              if (ok) {
-                try {
-                  await API.deleteFiles([currentImg.path]);
-                  Gallery.removeImages([currentImg.path]);
-                  images.splice(currentIndex, 1);
-                  if (images.length === 0) {
-                    close();
-                  } else {
-                    if (currentIndex >= images.length) currentIndex = images.length - 1;
-                    show();
+            isDeleteConfirmOpen = true;
+            const targetPath = currentImg.path;
+            API.askConfirm(`Удалить "${currentImg.filename}" в корзину WiPhoto?`)
+              .then(async (ok) => {
+                if (ok) {
+                  try {
+                    await API.deleteFiles([targetPath]);
+                    Gallery.removeImages([targetPath]);
+                    const idx = images.findIndex(item => item.path === targetPath);
+                    if (idx >= 0) {
+                      images.splice(idx, 1);
+                      if (idx < currentIndex) currentIndex--;
+                    }
+                    if (images.length === 0) {
+                      close();
+                    } else {
+                      if (currentIndex >= images.length) currentIndex = images.length - 1;
+                      if (currentIndex < 0) currentIndex = 0;
+                      show();
+                    }
+                    Utils.toast('Файл перемещен в корзину', 'success');
+                  } catch (err) {
+                    Utils.toast(`Ошибка: ${err}`, 'error');
                   }
-                  Utils.toast('Файл перемещен в корзину', 'success');
-                } catch (err) {
-                  Utils.toast(`Ошибка: ${err}`, 'error');
                 }
-              }
-            });
+              })
+              .finally(() => {
+                isDeleteConfirmOpen = false;
+              });
           }
           break;
         }
@@ -129,46 +197,40 @@ const Viewer = (() => {
           e.preventDefault();
           if (e.ctrlKey) {
             zoomTo('fit');
-          } else {
+          } else if (noMod) {
             setViewerRating(0);
           }
           break;
         case '1':
           e.preventDefault();
           if (e.ctrlKey) zoomTo('100');
-          else setViewerRating(1);
+          else if (noMod) setViewerRating(1);
           break;
         case '2':
           e.preventDefault();
           if (e.ctrlKey) zoomTo('200');
-          else setViewerRating(2);
+          else if (noMod) setViewerRating(2);
           break;
         case '3':
-          e.preventDefault();
-          setViewerRating(3);
+          if (noMod) { e.preventDefault(); setViewerRating(3); }
           break;
         case '4':
-          e.preventDefault();
-          setViewerRating(4);
+          if (noMod) { e.preventDefault(); setViewerRating(4); }
           break;
         case '5':
-          e.preventDefault();
-          setViewerRating(5);
+          if (noMod) { e.preventDefault(); setViewerRating(5); }
           break;
         case 'p':
         case 'P':
-          e.preventDefault();
-          setViewerFlag('picked');
+          if (noMod) { e.preventDefault(); setViewerFlag('picked'); }
           break;
         case 'x':
         case 'X':
-          e.preventDefault();
-          setViewerFlag('rejected');
+          if (noMod) { e.preventDefault(); setViewerFlag('rejected'); }
           break;
         case 'u':
         case 'U':
-          e.preventDefault();
-          setViewerFlag('');
+          if (noMod) { e.preventDefault(); setViewerFlag(''); }
           break;
       }
     });
@@ -179,24 +241,30 @@ const Viewer = (() => {
       imgEl.addEventListener('dblclick', toggleZoom);
       imgEl.addEventListener('wheel', handleWheelZoom, { passive: false });
       imgEl.addEventListener('mousedown', startPanning);
-      
-      imgEl.onload = () => {
-        resetZoom();
-        drawHistogram(imgEl);
 
-        // Trigger loaded transition
+      imgEl.onload = () => {
+        if (!imgEl.getAttribute('src')) return;
+        resetZoom();
+        const currentImg = images[currentIndex];
+        if (!currentImg?.is_video) {
+          drawHistogram(imgEl);
+        }
+
+        // Trigger loaded transition without forcing synchronous layout reflow
         imgEl.classList.remove('viewer-fade-in');
-        void imgEl.offsetWidth; // force reflow
-        imgEl.classList.add('viewer-fade-in');
+        requestAnimationFrame(() => {
+          imgEl.classList.add('viewer-fade-in');
+        });
       };
     }
-
-    document.addEventListener('mousemove', handlePanning);
-    document.addEventListener('mouseup', stopPanning);
   }
 
   function open(imageInfo) {
-    images = Gallery.getFilteredImages();
+    const viewer = document.getElementById('fullscreen-viewer');
+    if (viewer && !viewer.contains(document.activeElement)) {
+      previousFocusedElement = document.activeElement;
+    }
+    images = Gallery.getFilteredImages().slice();
     currentIndex = images.findIndex(i => i.path === imageInfo.path);
     if (currentIndex < 0) currentIndex = 0;
 
@@ -205,6 +273,7 @@ const Viewer = (() => {
 
   async function show() {
     if (currentIndex < 0 || currentIndex >= images.length) return;
+    const reqId = ++showRequestId;
 
     const viewer = document.getElementById('fullscreen-viewer');
     viewer.classList.remove('hidden');
@@ -216,6 +285,7 @@ const Viewer = (() => {
     document.getElementById('viewer-counter').textContent = `${currentIndex + 1} / ${images.length}`;
 
     // Clean active states
+    clearTimeout(histogramTimer);
     resetZoom();
 
     const imgEl = document.getElementById('viewer-image');
@@ -236,7 +306,7 @@ const Viewer = (() => {
       if (img.thumbnail) {
         imgEl.src = Utils.assetUrl(img.thumbnail);
       } else {
-        imgEl.src = '';
+        imgEl.removeAttribute('src');
       }
 
       // Add or show a play overlay button in the center
@@ -272,40 +342,67 @@ const Viewer = (() => {
       imgEl.classList.remove('hidden');
 
       // EXIF loading
-      loadExif(img.path);
+      loadExif(img.path, reqId);
 
       try {
         if (preloadCache.has(img.path)) {
           imgEl.src = preloadCache.get(img.path);
         } else {
           const fullPath = await API.loadFullImage(img.path, 3000);
+          if (reqId !== showRequestId) return;
           const src = Utils.assetUrl(fullPath);
           imgEl.src = src;
           preloadCache.set(img.path, src);
         }
       } catch (err) {
+        if (reqId !== showRequestId) return;
         Logger.error('Viewer', `Failed to load image at ${img.path}`, err);
-        imgEl.src = '';
+        imgEl.removeAttribute('src');
       }
     }
 
+    if (reqId !== showRequestId) return;
+
     // Trigger preloading for next/prev images
     triggerPreloads();
-    
+
     if (typeof Filmstrip !== 'undefined') {
       Filmstrip.update(images, currentIndex);
     }
   }
 
   function close() {
+    showRequestId++;
+    clearTimeout(histogramTimer);
+    if (panRafId !== null) {
+      cancelAnimationFrame(panRafId);
+      panRafId = null;
+    }
+    stopPanning();
+    detachPanListeners();
+    preloadCache.clear();
+
     const videoEl = document.getElementById('viewer-video');
     if (videoEl) {
       videoEl.pause();
       videoEl.src = '';
     }
+    const imgEl = document.getElementById('viewer-image');
+    if (imgEl) {
+      imgEl.removeAttribute('src');
+    }
     document.getElementById('viewer-play-overlay')?.classList.add('hidden');
     document.getElementById('fullscreen-viewer').classList.add('hidden');
     resetZoom();
+
+    if (previousFocusedElement && typeof previousFocusedElement.focus === 'function') {
+      try {
+        previousFocusedElement.focus();
+      } catch (_err) {
+        // Ignore focus restoration errors
+      }
+      previousFocusedElement = null;
+    }
   }
 
   function prev() {
@@ -324,27 +421,25 @@ const Viewer = (() => {
   async function triggerPreloads() {
     // Clean old entries to limit memory
     if (preloadCache.size > 8) {
-      const keepPaths = [];
+      const keepPaths = new Set();
       for (let i = -2; i <= 2; i++) {
         const idx = currentIndex + i;
-        if (idx >= 0 && idx < images.length) keepPaths.push(images[idx].path);
+        if (idx >= 0 && idx < images.length) keepPaths.add(images[idx].path);
       }
       for (const key of preloadCache.keys()) {
-        if (!keepPaths.includes(key)) {
+        if (!keepPaths.has(key)) {
           preloadCache.delete(key);
         }
       }
     }
 
     // Preload next
-    if (currentIndex < images.length - 1) {
-      const path = images[currentIndex + 1].path;
-      preloadPath(path);
+    if (currentIndex < images.length - 1 && !images[currentIndex + 1].is_video) {
+      preloadPath(images[currentIndex + 1].path);
     }
     // Preload prev
-    if (currentIndex > 0) {
-      const path = images[currentIndex - 1].path;
-      preloadPath(path);
+    if (currentIndex > 0 && !images[currentIndex - 1].is_video) {
+      preloadPath(images[currentIndex - 1].path);
     }
   }
 
@@ -352,7 +447,14 @@ const Viewer = (() => {
     if (preloadCache.has(path)) return;
     try {
       const fullPath = await API.loadFullImage(path, 3000);
-      preloadCache.set(path, Utils.assetUrl(fullPath));
+      const src = Utils.assetUrl(fullPath);
+      preloadCache.set(path, src);
+      // Warm browser decode cache without retaining DOM references
+      const preImg = new Image();
+      preImg.src = src;
+      if (typeof preImg.decode === 'function') {
+        preImg.decode().catch(() => {});
+      }
     } catch (err) {
       Logger.debug('Viewer', `Failed to preload image at ${path}: ${err}`);
     }
@@ -371,7 +473,7 @@ const Viewer = (() => {
     if (zoomScale === 1) {
       zoomScale = 2.5;
       imgEl.style.transition = 'transform 180ms cubic-bezier(0.32, 0.72, 0, 1)';
-      
+
       const rect = imgEl.getBoundingClientRect();
       const offsetX = e.clientX - rect.left - rect.width / 2;
       const offsetY = e.clientY - rect.top - rect.height / 2;
@@ -380,6 +482,7 @@ const Viewer = (() => {
     } else {
       imgEl.style.transition = 'transform 180ms cubic-bezier(0.32, 0.72, 0, 1)';
       resetZoom();
+      return;
     }
     updateTransform();
   }
@@ -409,6 +512,8 @@ const Viewer = (() => {
     startPanX = e.clientX - panX;
     startPanY = e.clientY - panY;
 
+    attachPanListeners();
+
     const imgEl = document.getElementById('viewer-image');
     if (imgEl) {
       imgEl.style.transition = 'none';
@@ -420,15 +525,21 @@ const Viewer = (() => {
     if (!isPanning) return;
     panX = e.clientX - startPanX;
     panY = e.clientY - startPanY;
-    updateTransform();
+    if (panRafId === null) {
+      panRafId = requestAnimationFrame(() => {
+        panRafId = null;
+        updateTransform();
+      });
+    }
   }
 
   function stopPanning() {
     if (isPanning) {
       isPanning = false;
+      detachPanListeners();
       const imgEl = document.getElementById('viewer-image');
       if (imgEl) {
-        imgEl.style.cursor = 'grab';
+        imgEl.style.cursor = zoomScale > 1 ? 'grab' : 'default';
       }
     }
   }
@@ -440,37 +551,59 @@ const Viewer = (() => {
     updateTransform();
 
     // Sync UI buttons
-    document.querySelectorAll('.viewer-zoom-btn').forEach(btn => btn.classList.remove('active'));
-    document.getElementById('viewer-zoom-fit')?.classList.add('active');
+    getZoomButtons().forEach(btn => btn.classList.remove('active'));
+    zoomFitBtnCache?.classList.add('active');
+    lastIsZoomedOne = true;
   }
 
   function updateTransform() {
     const imgEl = document.getElementById('viewer-image');
-    if (imgEl) {
-      imgEl.style.transform = `translate(${panX}px, ${panY}px) scale(${zoomScale})`;
-      imgEl.style.cursor = zoomScale > 1 ? 'grab' : 'default';
+    if (!imgEl) return;
 
-      if (zoomScale === 1) {
-        document.querySelectorAll('.viewer-zoom-btn').forEach(btn => btn.classList.remove('active'));
-        document.getElementById('viewer-zoom-fit')?.classList.add('active');
+    imgEl.style.transform = `translate(${panX}px, ${panY}px) scale(${zoomScale})`;
+    imgEl.style.cursor = isPanning ? 'grabbing' : (zoomScale > 1 ? 'grab' : 'default');
+
+    const isZoomedOne = zoomScale === 1;
+    if (isZoomedOne !== lastIsZoomedOne) {
+      lastIsZoomedOne = isZoomedOne;
+      if (isZoomedOne) {
+        getZoomButtons().forEach(btn => btn.classList.remove('active'));
+        zoomFitBtnCache?.classList.add('active');
       } else {
-        document.getElementById('viewer-zoom-fit')?.classList.remove('active');
+        zoomFitBtnCache?.classList.remove('active');
       }
     }
   }
 
-  
+  function persistImageMetadata(img) {
+    if (typeof API !== 'undefined') {
+      if (typeof API.updatePhotoMetadata === 'function') {
+        API.updatePhotoMetadata(img.path, img.rating, img.color_label || '', img.flag_status || '', img.tags || []).catch(() => {});
+      }
+      if (typeof API.writeXmpSidecar === 'function') {
+        API.writeXmpSidecar(img.path, img.rating, img.color_label || '', img.flag_status || '', img.tags || [])
+          .catch(err => Logger.error('Viewer', 'Failed to write XMP sidecar:', err));
+      }
+    }
+    if (typeof Gallery !== 'undefined' && typeof Gallery.getAllImages === 'function') {
+      const target = Gallery.getAllImages().find(i => i.path === img.path);
+      if (target && target !== img) {
+        target.rating = img.rating;
+        target.flag_status = img.flag_status;
+      }
+      if (typeof Gallery.applyFilters === 'function') {
+        Gallery.applyFilters();
+      }
+    }
+  }
+
   function setViewerRating(rating) {
     const currentImg = images[currentIndex];
     if (!currentImg) return;
     currentImg.rating = rating;
-    if (typeof Gallery !== 'undefined' && typeof Gallery.setRating === 'function') {
-      Gallery.setRating(rating);
-    } else if (typeof API !== 'undefined') {
-      API.saveRating(currentImg.path, rating).catch(() => {});
-    }
+    persistImageMetadata(currentImg);
     Utils.toast(`Рейтинг: ${rating > 0 ? rating + '★' : 'сброшен'}`, 'info');
-    loadExif(currentImg.path);
+    loadExif(currentImg.path, showRequestId);
     if (typeof Filmstrip !== 'undefined') Filmstrip.update(images, currentIndex);
   }
 
@@ -478,11 +611,7 @@ const Viewer = (() => {
     const currentImg = images[currentIndex];
     if (!currentImg) return;
     currentImg.flag_status = flag;
-    if (typeof Gallery !== 'undefined' && typeof Gallery.setFlagStatus === 'function') {
-      Gallery.setFlagStatus(flag);
-    } else if (typeof API !== 'undefined') {
-      API.saveFlag(currentImg.path, flag).catch(() => {});
-    }
+    persistImageMetadata(currentImg);
     const label = flag === 'picked' ? 'Выбранные' : (flag === 'rejected' ? 'Отклонённые' : 'снят');
     Utils.toast(`Флаг: ${label}`, 'info');
   }
@@ -512,7 +641,7 @@ const Viewer = (() => {
     if (!imgEl) return;
 
     // Reset active button class
-    document.querySelectorAll('.viewer-zoom-btn').forEach(btn => btn.classList.remove('active'));
+    getZoomButtons().forEach(btn => btn.classList.remove('active'));
     document.getElementById(`viewer-zoom-${mode}`)?.classList.add('active');
 
     imgEl.style.transition = 'transform 180ms cubic-bezier(0.32, 0.72, 0, 1)';
@@ -520,21 +649,27 @@ const Viewer = (() => {
     if (mode === 'fit') {
       resetZoom();
     } else {
-      const scaleX = window.innerWidth / imgEl.naturalWidth;
-      const scaleY = window.innerHeight / imgEl.naturalHeight;
+      if (!imgEl.naturalWidth || !imgEl.naturalHeight) return;
+      const scaleX = (window.innerWidth * 0.95) / imgEl.naturalWidth;
+      const scaleY = (window.innerHeight * 0.90) / imgEl.naturalHeight;
       const baseScale = Math.min(scaleX, scaleY);
-      
+      if (!isFinite(baseScale) || baseScale <= 0) return;
+
+      let targetScale = 1;
       if (mode === 'fill') {
-        zoomScale = Math.max(scaleX, scaleY) / baseScale;
+        targetScale = Math.max(scaleX, scaleY) / baseScale;
       } else if (mode === '100') {
-        zoomScale = 1 / baseScale;
+        targetScale = 1 / baseScale;
       } else if (mode === '200') {
-        zoomScale = 2 / baseScale;
+        targetScale = 2 / baseScale;
       }
-      
+
+      zoomScale = Math.min(8, Math.max(1, targetScale));
       panX = 0;
       panY = 0;
-      updateTransform();
+      lastIsZoomedOne = zoomScale === 1;
+      imgEl.style.transform = `translate(0px, 0px) scale(${zoomScale})`;
+      imgEl.style.cursor = zoomScale > 1 ? 'grab' : 'default';
     }
   }
 
@@ -546,13 +681,14 @@ const Viewer = (() => {
   }
 
   // ─── EXIF Loading ───
-  async function loadExif(path) {
+  async function loadExif(path, reqId = showRequestId) {
     const exifEl = document.getElementById('viewer-exif');
     if (!exifEl) return;
     exifEl.textContent = 'Загрузка EXIF...';
 
     try {
       const data = await API.readExif(path);
+      if (reqId !== showRequestId) return;
       const cam = data.find(e => e.key === 'Камера')?.value || 'Unknown Camera';
       const lens = data.find(e => e.key === 'Объектив')?.value;
       const lensStr = lens ? `\n${lens}` : '';
@@ -563,10 +699,11 @@ const Viewer = (() => {
       const isoStr = iso ? `ISO ${iso}` : '';
       const focal = data.find(e => e.key === 'Фокусное расстояние')?.value;
       const focalStr = focal ? `${focal}mm` : '';
-      
+
       const settings = [exp, fStr, isoStr, focalStr].filter(Boolean).join('  ');
       exifEl.textContent = `${cam}${lensStr}\n${settings}`;
     } catch (err) {
+      if (reqId !== showRequestId) return;
       Logger.warn('Viewer', `Failed to load EXIF for ${path}`, err);
       exifEl.textContent = 'EXIF не найден';
     }
@@ -579,23 +716,30 @@ const Viewer = (() => {
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
+    const reqId = showRequestId;
     clearTimeout(histogramTimer);
     histogramTimer = setTimeout(() => {
-      // Create a scaling canvas to sample pixels quickly
-      const sampleCanvas = document.createElement('canvas');
-      sampleCanvas.width = 120;
-      sampleCanvas.height = 80;
-      const sampleCtx = sampleCanvas.getContext('2d');
+      if (reqId !== showRequestId) return;
+      if (!img.naturalWidth || !img.naturalHeight) return;
+
+      if (!sampleCanvas) {
+        sampleCanvas = document.createElement('canvas');
+        sampleCanvas.width = 120;
+        sampleCanvas.height = 80;
+        sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+      }
+      if (!sampleCtx) return;
 
       try {
+        sampleCtx.clearRect(0, 0, sampleCanvas.width, sampleCanvas.height);
         sampleCtx.drawImage(img, 0, 0, sampleCanvas.width, sampleCanvas.height);
         const imgData = sampleCtx.getImageData(0, 0, sampleCanvas.width, sampleCanvas.height);
         const data = imgData.data;
 
-        const rHist = new Array(256).fill(0);
-        const gHist = new Array(256).fill(0);
-        const bHist = new Array(256).fill(0);
-        const lHist = new Array(256).fill(0);
+        rHist.fill(0);
+        gHist.fill(0);
+        bHist.fill(0);
+        lHist.fill(0);
         let shadowCount = 0;
         let highlightCount = 0;
         const totalPixels = data.length / 4;
@@ -605,18 +749,24 @@ const Viewer = (() => {
           const g = data[i + 1];
           const b = data[i + 2];
           const l = Math.round(r * 0.299 + g * 0.587 + b * 0.114);
-          
+
           rHist[r]++;
           gHist[g]++;
           bHist[b]++;
           lHist[l]++;
-          
+
           if (l === 0) shadowCount++;
           if (l === 255) highlightCount++;
         }
 
-        // Find max value to normalize height
-        const maxVal = Math.max(...rHist, ...gHist, ...bHist, ...lHist);
+        // Find max value to normalize height without stack spread
+        let maxVal = 0;
+        for (let i = 0; i < 256; i++) {
+          if (rHist[i] > maxVal) maxVal = rHist[i];
+          if (gHist[i] > maxVal) maxVal = gHist[i];
+          if (bHist[i] > maxVal) maxVal = bHist[i];
+          if (lHist[i] > maxVal) maxVal = lHist[i];
+        }
         if (maxVal === 0) return;
 
         const w = canvas.width;
@@ -641,13 +791,13 @@ const Viewer = (() => {
         drawChannel(rHist, 'rgba(239, 68, 68, 0.7)');
         drawChannel(gHist, 'rgba(34, 197, 94, 0.7)');
         drawChannel(bHist, 'rgba(59, 130, 246, 0.7)');
-        
+
         ctx.globalCompositeOperation = 'source-over';
         drawChannel(lHist, 'rgba(255, 255, 255, 0.9)');
 
         const shadowPerc = (shadowCount / totalPixels) * 100;
         const highlightPerc = (highlightCount / totalPixels) * 100;
-        
+
         const overlay = document.getElementById('viewer-info-overlay');
         if (overlay) {
           let clippingCont = document.getElementById('histogram-clipping');

@@ -1,6 +1,7 @@
 // ═══ Tags Module with Autocomplete ═══
 
 const Tags = (() => {
+  let isInitialized = false;
   let activeImage = null;
   let activeAutocompleteIdx = -1;
   let autocompleteList = [];
@@ -11,6 +12,9 @@ const Tags = (() => {
   const globalListEl = () => document.getElementById('global-tags-list');
 
   function init() {
+    if (isInitialized) return;
+    isInitialized = true;
+
     const input = inputEl();
     if (!input) return;
 
@@ -202,6 +206,16 @@ const Tags = (() => {
       activeImage.tags = activeImage.tags.filter(t => t !== tag);
     }
 
+    if (currentActiveFilterTag && currentActiveFilterTag === tag) {
+      const remainingAllTags = Gallery.getAllTags();
+      if (!remainingAllTags.includes(currentActiveFilterTag)) {
+        currentActiveFilterTag = '';
+        Gallery.clearTagFilter();
+      } else {
+        Gallery.applyFilters();
+      }
+    }
+
     renderImageTags();
     renderGlobalTags();
   }
@@ -214,6 +228,9 @@ const Tags = (() => {
     container.innerHTML = '';
 
     const allTags = Gallery.getAllTags();
+    if (currentActiveFilterTag && !allTags.includes(currentActiveFilterTag)) {
+      currentActiveFilterTag = '';
+    }
     if (allTags.length === 0) {
       container.innerHTML = '<span class="tags-placeholder" style="padding: 4px 12px; display:block;">Нет тегов</span>';
       return;

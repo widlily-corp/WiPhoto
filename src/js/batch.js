@@ -1,7 +1,17 @@
 // ═══ Batch Operations Module (Rename & Export) ═══
 
 const BatchOps = (() => {
+  let isInitialized = false;
+  let isRenaming = false;
+  let isExporting = false;
+
+  function sanitizeFilenameStem(name) {
+    return String(name || '').replace(/[\\/:*?"<>|]/g, '_').trim();
+  }
+
   function init() {
+    if (isInitialized) return;
+    isInitialized = true;
     // ─── Rename Modal Triggers ───
     const patternSelect = document.getElementById('rename-pattern');
     patternSelect?.addEventListener('change', (e) => {
@@ -66,15 +76,17 @@ const BatchOps = (() => {
   }
 
   async function confirmRename() {
+    if (isRenaming) return;
     const selected = Gallery.getSelectedImages();
     if (selected.length === 0) return;
 
     const pattern = document.getElementById('rename-pattern').value;
-    const startNum = parseInt(document.getElementById('rename-start-num').value) || 1;
-    const customPrefix = document.getElementById('rename-custom-prefix').value.trim();
+    const startNumRaw = parseInt(document.getElementById('rename-start-num').value, 10);
+    const startNum = Number.isFinite(startNumRaw) && startNumRaw >= 0 ? startNumRaw : 1;
+    const customPrefix = sanitizeFilenameStem(document.getElementById('rename-custom-prefix').value);
 
     if (pattern === 'custom' && !customPrefix) {
-      Utils.toast('Введите префикс имени', 'warning');
+      Utils.toast('Введите корректный префикс имени', 'warning');
       return;
     }
 
@@ -82,8 +94,9 @@ const BatchOps = (() => {
     selected.forEach((img, idx) => {
       const ext = Utils.getExtension(img.path);
       const sep = img.path.includes('/') ? '/' : '\\';
-      const dir = img.path.substring(0, img.path.lastIndexOf(sep));
-      
+      const lastSep = img.path.lastIndexOf(sep);
+      const dir = lastSep >= 0 ? img.path.substring(0, lastSep) : '';
+
       let stem = '';
       if (pattern === 'custom') {
         stem = customPrefix;
@@ -98,32 +111,43 @@ const BatchOps = (() => {
           stem = 'date-unknown';
         }
       } else {
-        const origName = img.filename;
-        stem = origName.substring(0, origName.lastIndexOf('.'));
+        const origName = img.filename || Utils.getFilename(img.path);
+        const dotIdx = origName.lastIndexOf('.');
+        stem = sanitizeFilenameStem(dotIdx > 0 ? origName.substring(0, dotIdx) : origName) || 'file';
       }
 
-      const newName = `${stem}_${startNum + idx}.${ext}`;
-      const newPath = `${dir}${sep}${newName}`;
+      const newName = ext ? `${stem}_${startNum + idx}.${ext}` : `${stem}_${startNum + idx}`;
+      const newPath = dir ? `${dir}${sep}${newName}` : newName;
       renameMap.push([img.path, newPath]);
     });
 
+    isRenaming = true;
     try {
       const renamedCount = await API.batchRename(renameMap);
       if (renamedCount > 0) {
-        // Sync paths in local memory
-        renameMap.forEach(([oldPath, newPath]) => {
-          const img = Gallery.getAllImages().find(i => i.path === oldPath);
-          if (img) {
-            img.path = newPath;
-            img.filename = Utils.getFilename(newPath);
-          }
-        });
-        Gallery.applyFilters();
+        if (renamedCount === renameMap.length) {
+          // Sync paths in local memory when all succeeded
+          renameMap.forEach(([oldPath, newPath]) => {
+            const img = Gallery.getAllImages().find(i => i.path === oldPath);
+            if (img) {
+              img.path = newPath;
+              img.filename = Utils.getFilename(newPath);
+            }
+          });
+          Gallery.applyFilters();
+        } else if (typeof App !== 'undefined' && App.currentFolder) {
+          // Partial rename (e.g. skipped collisions): rescan to match disk state
+          const recursive = document.getElementById('checkbox-recursive')?.checked ?? true;
+          const refreshed = await API.scanFolder(App.currentFolder, recursive);
+          Gallery.setImages(refreshed);
+        }
         Utils.toast(`Успешно переименовано файлов: ${renamedCount}`, 'success');
       }
       document.getElementById('modal-batch-rename')?.classList.add('hidden');
     } catch (err) {
       Utils.toast(`Ошибка пакетного переименования: ${err}`, 'error');
+    } finally {
+      isRenaming = false;
     }
   }
 
@@ -158,26 +182,36 @@ const BatchOps = (() => {
   }
 
   async function confirmExport() {
+    if (isExporting) return;
     const selected = Gallery.getSelectedImages();
     if (selected.length === 0) return;
 
-    const destDir = await API.openFolderDialog();
-    if (!destDir) return;
+    const maxWRaw = document.getElementById('export-max-w').value.trim();
+    const maxHRaw = document.getElementById('export-max-h').value.trim();
+    const parsedMaxW = maxWRaw ? parseInt(maxWRaw, 10) : null;
+    const parsedMaxH = maxHRaw ? parseInt(maxHRaw, 10) : null;
 
-    const format = document.getElementById('export-format').value;
-    const quality = parseInt(document.getElementById('export-quality').value) || 90;
-    const maxW = document.getElementById('export-max-w').value;
-    const maxH = document.getElementById('export-max-h').value;
-    const watermarkText = document.getElementById('export-watermark').value.trim();
+    if ((maxWRaw && (!Number.isFinite(parsedMaxW) || parsedMaxW <= 0)) ||
+        (maxHRaw && (!Number.isFinite(parsedMaxH) || parsedMaxH <= 0))) {
+      Utils.toast('Ширина и высота должны быть положительными числами', 'warning');
+      return;
+    }
 
-    const paths = selected.map(i => i.path);
-    const parsedMaxW = maxW ? parseInt(maxW) : null;
-    const parsedMaxH = maxH ? parseInt(maxH) : null;
-
-    Utils.toast('Выполняется экспорт файлов...', 'info', 3000);
-    document.getElementById('modal-batch-export')?.classList.add('hidden');
-
+    isExporting = true;
     try {
+      const destDir = await API.openFolderDialog();
+      if (!destDir) return;
+
+      const format = document.getElementById('export-format').value;
+      const qualityRaw = parseInt(document.getElementById('export-quality').value, 10);
+      const quality = Number.isFinite(qualityRaw) ? Math.min(100, Math.max(10, qualityRaw)) : 90;
+      const watermarkText = document.getElementById('export-watermark').value.trim();
+
+      const paths = selected.map(i => i.path);
+
+      Utils.toast('Выполняется экспорт файлов...', 'info', 3000);
+      document.getElementById('modal-batch-export')?.classList.add('hidden');
+
       const exportedCount = await API.exportFiles(
         paths,
         destDir,
@@ -190,6 +224,8 @@ const BatchOps = (() => {
       Utils.toast(`Экспорт завершен! Обработано файлов: ${exportedCount}`, 'success');
     } catch (err) {
       Utils.toast(`Ошибка экспорта: ${err}`, 'error');
+    } finally {
+      isExporting = false;
     }
   }
 

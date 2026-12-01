@@ -111,7 +111,7 @@ const CommandPalette = (() => {
     { id: 'slideshow', name: 'Запустить слайдшоу', group: 'Вид', shortcut: 'F8', action: () => document.getElementById('btn-slideshow')?.click() },
 
     // Edit
-    { id: 'edit-photo', name: 'Редактировать выбранное изображение', group: 'Редактирование', shortcut: 'Enter', action: () => {
+    { id: 'edit-photo', name: 'Редактировать выбранное изображение', group: 'Редактирование', shortcut: 'E', action: () => {
         const sel = Gallery.getSelectedImages();
         if (sel.length > 0) App.openEditor(sel[0]);
         else Utils.toast('Выберите фотографию для редактирования', 'warning');
@@ -159,7 +159,7 @@ const CommandPalette = (() => {
           BatchOps.showExportModal();
         }
     }},
-    { id: 'nav-trash', name: 'Открыть корзину удалённых файлов', group: 'Инструменты', shortcut: 'Del', action: () => {
+    { id: 'nav-trash', name: 'Открыть корзину удалённых файлов', group: 'Инструменты', shortcut: '', action: () => {
         if (typeof Trash !== 'undefined') Trash.open();
     }},
 
@@ -181,6 +181,14 @@ const CommandPalette = (() => {
     // Global keyboard listener for Cmd+K / Ctrl+K
     document.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        const isWelcomeActive = document.getElementById('welcome-screen')?.classList.contains('active');
+        const updaterState = typeof getUpdaterState === 'function' ? getUpdaterState() : '';
+        const isUpdaterLocked = typeof UPDATER_STATES !== 'undefined' && (
+          updaterState === UPDATER_STATES.DOWNLOADING ||
+          updaterState === UPDATER_STATES.VERIFYING ||
+          updaterState === UPDATER_STATES.RESTARTING
+        );
+        if (isWelcomeActive || isUpdaterLocked) return;
         e.preventDefault();
         toggle();
       }
@@ -201,6 +209,7 @@ const CommandPalette = (() => {
       switch (e.key) {
         case 'Escape':
           e.preventDefault();
+          e.stopPropagation?.();
           hide();
           break;
         case 'ArrowDown':
@@ -367,10 +376,10 @@ const CommandPalette = (() => {
       'slideshow': 'F8',
       'undo-edit': 'Ctrl+Z',
       'redo-edit': 'Ctrl+Y',
-      'edit-photo': 'Enter',
+      'edit-photo': 'E',
       'batch-rename': 'F2',
       'batch-export': 'Ctrl+E',
-      'nav-trash': 'Del'
+      'nav-trash': ''
     };
     return shortcuts[id] || '';
   }

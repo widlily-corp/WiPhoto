@@ -4,6 +4,15 @@ const GPURenderer = (() => {
   let canvasContext = null;
   let adjustmentsBuffer = null;
   let bindGroupLayout = null;
+
+  // Cached GPU resources across frames
+  let cachedInputTexture = null;
+  let cachedOutputTexture = null;
+  let cachedBindGroup = null;
+  let cachedWidth = 0;
+  let cachedHeight = 0;
+  let lastImageBitmap = null;
+  const uniformData = new Float32Array(8);
   
   const SHADER_CODE = `
     struct Adjustments {
@@ -72,16 +81,53 @@ const GPURenderer = (() => {
     return typeof navigator !== 'undefined' && !!navigator.gpu;
   }
 
+  function releaseTextures() {
+    if (cachedInputTexture) {
+      cachedInputTexture.destroy();
+      cachedInputTexture = null;
+    }
+    if (cachedOutputTexture) {
+      cachedOutputTexture.destroy();
+      cachedOutputTexture = null;
+    }
+    cachedBindGroup = null;
+    cachedWidth = 0;
+    cachedHeight = 0;
+    lastImageBitmap = null;
+  }
+
+  function dispose() {
+    releaseTextures();
+    if (adjustmentsBuffer) {
+      adjustmentsBuffer.destroy();
+      adjustmentsBuffer = null;
+    }
+    pipeline = null;
+    bindGroupLayout = null;
+    canvasContext = null;
+    device = null;
+  }
+
   async function init(canvas) {
-    if (!isAvailable()) return false;
+    if (!isAvailable() || !canvas) return false;
 
     try {
       const adapter = await navigator.gpu.requestAdapter();
       if (!adapter) return false;
 
       device = await adapter.requestDevice();
+      if (device.lost && typeof device.lost.then === 'function') {
+        device.lost.then(() => {
+          dispose();
+        });
+      }
 
       canvasContext = canvas.getContext('webgpu');
+      if (!canvasContext) {
+        dispose();
+        return false;
+      }
+
       const canvasFormat = navigator.gpu.getPreferredCanvasFormat();
       canvasContext.configure({
         device,
@@ -146,104 +192,109 @@ const GPURenderer = (() => {
     }
   }
 
-  async function render(imageBitmap, adjustments) {
-    if (!device || !pipeline) {
+  async function render(imageBitmap, adjustments = {}) {
+    if (!device || !pipeline || !canvasContext) {
       throw new Error('GPURenderer not initialized');
+    }
+    if (!imageBitmap || imageBitmap.width <= 0 || imageBitmap.height <= 0) {
+      return;
     }
 
     const { width, height } = imageBitmap;
-    
+
     // Ensure canvas dimensions match image
     if (canvasContext.canvas.width !== width || canvasContext.canvas.height !== height) {
       canvasContext.canvas.width = width;
       canvasContext.canvas.height = height;
     }
 
-    // 1. Upload image to texture
-    const inputTexture = device.createTexture({
-      size: [width, height, 1],
-      format: 'rgba8unorm',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
-    });
-    
-    device.queue.copyExternalImageToTexture(
-      { source: imageBitmap },
-      { texture: inputTexture },
-      [width, height]
-    );
+    // 1. Reuse textures and bindGroup when dimensions match
+    const sizeChanged = width !== cachedWidth || height !== cachedHeight || !cachedInputTexture || !cachedOutputTexture || !cachedBindGroup;
+    if (sizeChanged) {
+      releaseTextures();
+      cachedWidth = width;
+      cachedHeight = height;
 
-    // 2. Create output texture (rendered directly to canvas via compute shader if possible, 
-    // or we render to a storage texture and copy to canvas. Wait, canvas texture doesn't support storage usage often.
-    // So we use an intermediate texture and then copy)
-    const outputTexture = device.createTexture({
-      size: [width, height, 1],
-      format: 'rgba8unorm',
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
-    });
+      cachedInputTexture = device.createTexture({
+        size: [width, height, 1],
+        format: 'rgba8unorm',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+      });
 
-    // 3. Update uniforms
-    const uniforms = new Float32Array([
-      adjustments.exposure || 0,
-      adjustments.contrast || 0,
-      adjustments.temperature || 0,
-      adjustments.saturation || 0,
-      adjustments.highlights || 0,
-      adjustments.shadows || 0,
-      0, // padding
-      0, // padding
-    ]);
-    device.queue.writeBuffer(adjustmentsBuffer, 0, uniforms);
+      cachedOutputTexture = device.createTexture({
+        size: [width, height, 1],
+        format: 'rgba8unorm',
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
+      });
 
-    // 4. Bind group
-    const bindGroup = device.createBindGroup({
-      layout: bindGroupLayout,
-      entries: [
-        {
-          binding: 0,
-          resource: inputTexture.createView(),
-        },
-        {
-          binding: 1,
-          resource: outputTexture.createView(),
-        },
-        {
-          binding: 2,
-          resource: {
-            buffer: adjustmentsBuffer,
+      cachedBindGroup = device.createBindGroup({
+        layout: bindGroupLayout,
+        entries: [
+          {
+            binding: 0,
+            resource: cachedInputTexture.createView(),
           },
-        },
-      ],
-    });
+          {
+            binding: 1,
+            resource: cachedOutputTexture.createView(),
+          },
+          {
+            binding: 2,
+            resource: {
+              buffer: adjustmentsBuffer,
+            },
+          },
+        ],
+      });
+    }
 
-    // 5. Dispatch compute pass
+    // 2. Upload image only when source bitmap changes
+    if (sizeChanged || imageBitmap !== lastImageBitmap) {
+      device.queue.copyExternalImageToTexture(
+        { source: imageBitmap },
+        { texture: cachedInputTexture },
+        [width, height]
+      );
+      lastImageBitmap = imageBitmap;
+    }
+
+    // 3. Update uniforms in-place
+    uniformData[0] = adjustments.exposure || 0;
+    uniformData[1] = adjustments.contrast || 0;
+    uniformData[2] = adjustments.temperature || 0;
+    uniformData[3] = adjustments.saturation || 0;
+    uniformData[4] = adjustments.highlights || 0;
+    uniformData[5] = adjustments.shadows || 0;
+    uniformData[6] = 0;
+    uniformData[7] = 0;
+    device.queue.writeBuffer(adjustmentsBuffer, 0, uniformData);
+
+    // 4. Dispatch compute pass
     const commandEncoder = device.createCommandEncoder();
     const computePass = commandEncoder.beginComputePass();
     computePass.setPipeline(pipeline);
     const computeGroupCountX = Math.ceil(width / 16);
     const computeGroupCountY = Math.ceil(height / 16);
-    computePass.setBindGroup(0, bindGroup);
+    computePass.setBindGroup(0, cachedBindGroup);
     computePass.dispatchWorkgroups(computeGroupCountX, computeGroupCountY);
     computePass.end();
 
-    // 6. Copy intermediate to canvas
+    // 5. Copy intermediate to canvas
     const currentTexture = canvasContext.getCurrentTexture();
     commandEncoder.copyTextureToTexture(
-      { texture: outputTexture },
+      { texture: cachedOutputTexture },
       { texture: currentTexture },
       [width, height, 1]
     );
 
     device.queue.submit([commandEncoder.finish()]);
-
-    // Clean up
-    inputTexture.destroy();
-    outputTexture.destroy();
   }
 
   return {
     isAvailable,
     init,
     render,
+    dispose,
   };
 })();
 

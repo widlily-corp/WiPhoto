@@ -18,23 +18,30 @@ const Shortcuts = (() => {
       activeEl.tagName === 'SELECT' ||
       activeEl.isContentEditable
     )) {
-      // Allow Escape to close modals even if focused on input
-      if (e.key === 'Escape') {
+      // Allow Escape to close modals even if focused on input (unless CommandPalette handles it)
+      if (e.key === 'Escape' && activeEl.id !== 'command-palette-input') {
         closeActiveOverlays();
       }
       return;
     }
 
+    const noMod = !e.ctrlKey && !e.altKey && !e.metaKey;
     const selected = Gallery.getSelectedImages();
     const isEditorActive = document.getElementById('view-editor').classList.contains('active');
     const isViewerActive = !document.getElementById('fullscreen-viewer').classList.contains('hidden');
     const isSlideshowActive = !document.getElementById('slideshow-overlay').classList.contains('hidden');
     const isCompareActive = document.getElementById('compare-viewer') && !document.getElementById('compare-viewer').classList.contains('hidden');
+    const hasOpenModal = !!document.querySelector('.modal:not(.hidden)');
+    const isWelcomeActive = document.getElementById('welcome-screen')?.classList.contains('active');
 
     // ─── Universal Shortcuts ───
     if (e.key === 'Escape') {
       e.preventDefault();
       closeActiveOverlays();
+      return;
+    }
+
+    if (hasOpenModal || isWelcomeActive) {
       return;
     }
 
@@ -245,7 +252,7 @@ const Shortcuts = (() => {
     }
 
     // E: Edit
-    if (e.key.toLowerCase() === 'e') {
+    if (noMod && e.key.toLowerCase() === 'e') {
       if (selected.length === 1) {
         e.preventDefault();
         App.openEditor(selected[0]);
@@ -254,7 +261,7 @@ const Shortcuts = (() => {
     }
 
     // F / Enter: Fullscreen
-    if (e.key.toLowerCase() === 'f' || e.key === 'Enter') {
+    if (noMod && (e.key.toLowerCase() === 'f' || e.key === 'Enter')) {
       if (selected.length > 0) {
         e.preventDefault();
         Viewer.open(selected[0]);
@@ -263,7 +270,7 @@ const Shortcuts = (() => {
     }
 
     // Space: Toggle Right Sidebar Preview
-    if (e.key === ' ') {
+    if (noMod && e.key === ' ') {
       e.preventDefault();
       const rightSidebar = document.getElementById('right-sidebar');
       if (rightSidebar) {
@@ -273,7 +280,7 @@ const Shortcuts = (() => {
     }
 
     // Delete: Delete selected
-    if (e.key === 'Delete') {
+    if (noMod && e.key === 'Delete') {
       if (selected.length > 0) {
         e.preventDefault();
         const ok = await API.askConfirm(`Удалить ${selected.length} файл(ов) в корзину WiPhoto?`);
@@ -328,7 +335,7 @@ const Shortcuts = (() => {
     }
 
     // Ratings: 0-5
-    if (e.key >= '0' && e.key <= '5') {
+    if (noMod && e.key >= '0' && e.key <= '5') {
       if (selected.length > 0) {
         e.preventDefault();
         Gallery.setRating(parseInt(e.key));
@@ -338,7 +345,7 @@ const Shortcuts = (() => {
     }
 
     // Flags: P (Pick), X (Reject), U (Unflag)
-    if (e.key.toLowerCase() === 'p') {
+    if (noMod && e.key.toLowerCase() === 'p') {
       if (selected.length > 0) {
         e.preventDefault();
         Gallery.setFlagStatus('picked');
@@ -346,7 +353,7 @@ const Shortcuts = (() => {
       }
       return;
     }
-    if (e.key.toLowerCase() === 'x') {
+    if (noMod && e.key.toLowerCase() === 'x') {
       if (selected.length > 0) {
         e.preventDefault();
         Gallery.setFlagStatus('rejected');
@@ -354,7 +361,7 @@ const Shortcuts = (() => {
       }
       return;
     }
-    if (e.key.toLowerCase() === 'u') {
+    if (noMod && e.key.toLowerCase() === 'u') {
       if (selected.length > 0) {
         e.preventDefault();
         Gallery.setFlagStatus('');
@@ -371,7 +378,7 @@ const Shortcuts = (() => {
       '8': 'green',
       '9': 'blue'
     };
-    if (e.key in colorMap) {
+    if (noMod && e.key in colorMap) {
       if (selected.length > 0) {
         e.preventDefault();
         const color = colorMap[e.key];
@@ -383,35 +390,73 @@ const Shortcuts = (() => {
   }
 
   function closeActiveOverlays() {
-    // 0. If compare viewer is active, close it
+    // 0. If command palette is open, close it first
+    const cp = document.getElementById('command-palette');
+    if (cp && !cp.classList.contains('hidden')) {
+      if (typeof CommandPalette !== 'undefined') CommandPalette.hide();
+      return;
+    }
+
+    // 1. Close topmost open modal first (respecting OTA updater lock)
+    const openModals = Array.from(document.querySelectorAll('.modal:not(.hidden)'));
+    if (openModals.length > 0) {
+      const topModal = openModals[openModals.length - 1];
+      if (topModal.id === 'modal-updater') {
+        const state = typeof getUpdaterState === 'function' ? getUpdaterState() : '';
+        if (typeof UPDATER_STATES !== 'undefined' && (
+          state === UPDATER_STATES.DOWNLOADING ||
+          state === UPDATER_STATES.VERIFYING ||
+          state === UPDATER_STATES.RESTARTING
+        )) {
+          return;
+        }
+        if (typeof hideUpdateModal === 'function') {
+          hideUpdateModal();
+        } else {
+          topModal.classList.add('hidden');
+        }
+        return;
+      }
+      if (topModal.id === 'modal-duplicates' && typeof Settings !== 'undefined' && typeof Settings.cancelDuplicateSearch === 'function') {
+        Settings.cancelDuplicateSearch();
+      }
+      topModal.classList.add('hidden');
+      return;
+    }
+
+    // 2. If compare viewer is active, close it
     const compareViewer = document.getElementById('compare-viewer');
     if (compareViewer && !compareViewer.classList.contains('hidden')) {
       if (typeof CompareMode !== 'undefined') CompareMode.close();
       return;
     }
-    // 1. If slideshow is active, close it
+
+    // 3. If slideshow is active, close it
     const slideshow = document.getElementById('slideshow-overlay');
     if (slideshow && !slideshow.classList.contains('hidden')) {
       if (typeof Slideshow !== 'undefined') Slideshow.stop();
       return;
     }
 
-    // 2. If fullscreen viewer is active, close it
+    // 4. If fullscreen viewer is active, close it
     const viewer = document.getElementById('fullscreen-viewer');
     if (viewer && !viewer.classList.contains('hidden')) {
       if (typeof Viewer !== 'undefined') Viewer.close();
       return;
     }
 
-    // 3. If editor is active, close it
+    // 5. If editor is active, cancel crop first, else close editor
     const editor = document.getElementById('view-editor');
     if (editor && editor.classList.contains('active')) {
-      if (typeof Editor !== 'undefined') Editor.close();
+      if (typeof Editor !== 'undefined') {
+        if (typeof Editor.isCropActive === 'function' && Editor.isCropActive()) {
+          Editor.cancelCrop();
+        } else {
+          Editor.close();
+        }
+      }
       return;
     }
-
-    // 4. Close any open modals
-    document.querySelectorAll('.modal').forEach(m => m.classList.add('hidden'));
   }
 
   return { init };

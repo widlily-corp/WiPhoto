@@ -4,6 +4,7 @@ const WiPhotoMap = (() => {
   let mapInstance = null;
   let superclusterInstance = null;
   let markerLayerGroup = null;
+  let resizeObserver = null;
   let currentGeoPoints = [];
   let isInitialized = false;
 
@@ -66,6 +67,15 @@ const WiPhotoMap = (() => {
         updateClusters();
       });
 
+      if (typeof ResizeObserver !== 'undefined') {
+        resizeObserver = new ResizeObserver(() => {
+          if (mapInstance && container.clientWidth > 0 && container.clientHeight > 0) {
+            mapInstance.invalidateSize();
+          }
+        });
+        resizeObserver.observe(container);
+      }
+
       isInitialized = true;
     }
 
@@ -95,7 +105,7 @@ const WiPhotoMap = (() => {
     }
 
     const photoList = Array.isArray(photos) ? photos : (typeof Gallery !== 'undefined' ? Gallery.getFilteredImages() : []);
-    
+
     // Extract valid GeoJSON points
     currentGeoPoints = [];
     const bounds = [];
@@ -113,19 +123,47 @@ const WiPhotoMap = (() => {
       superclusterInstance.load(currentGeoPoints);
     }
 
-    // Fit map bounds to show all geotagged photo points
-    if (bounds.length > 0) {
-      mapInstance.fitBounds(bounds, { padding: [40, 40] });
-    } else {
-      updateClusters();
-    }
-
-    // Invalidate map size to prevent incomplete container rendering
-    setTimeout(() => {
-      if (mapInstance) {
-        mapInstance.invalidateSize();
+    const applyMapBounds = () => {
+      if (!mapInstance) return;
+      mapInstance.invalidateSize();
+      if (bounds.length > 0) {
+        mapInstance.fitBounds(bounds, { padding: [40, 40] });
+      } else {
+        updateClusters();
       }
-    }, 150);
+    };
+
+    // Ensure container size is measured before fitBounds, then settle after view transition
+    applyMapBounds();
+    requestAnimationFrame(() => {
+      applyMapBounds();
+    });
+  }
+
+  function createPopupElement(photo, thumbUrl, zeroCopyUrl, lat, lon) {
+    const card = document.createElement('div');
+    card.className = 'map-popup-card';
+
+    const img = document.createElement('img');
+    img.src = thumbUrl || zeroCopyUrl || '';
+    img.className = 'map-popup-thumb';
+    img.alt = photo.filename || '';
+    img.addEventListener('click', () => {
+      openPhotoView(photo.path);
+    });
+    card.appendChild(img);
+
+    const title = document.createElement('div');
+    title.className = 'map-popup-title';
+    title.textContent = photo.filename || '';
+    card.appendChild(title);
+
+    const coords = document.createElement('div');
+    coords.className = 'map-popup-coords';
+    coords.textContent = `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+    card.appendChild(coords);
+
+    return card;
   }
 
   // Update visible clusters and markers based on current viewport & zoom level
@@ -156,8 +194,15 @@ const WiPhotoMap = (() => {
         const sizeClass = count < 10 ? 'wiphoto-cluster-small' : (count < 100 ? 'wiphoto-cluster-medium' : 'wiphoto-cluster-large');
         const diameter = Math.min(60, Math.max(32, 28 + Math.log2(count) * 4));
 
+        const badge = document.createElement('div');
+        badge.className = `wiphoto-cluster-marker ${sizeClass}`;
+        badge.style.width = `${diameter}px`;
+        badge.style.height = `${diameter}px`;
+        badge.style.lineHeight = `${diameter}px`;
+        badge.textContent = String(feature.properties.point_count_abbreviated || count);
+
         const clusterIcon = L.divIcon({
-          html: `<div class="wiphoto-cluster-marker ${sizeClass}" style="width: ${diameter}px; height: ${diameter}px; line-height: ${diameter}px;">${feature.properties.point_count_abbreviated || count}</div>`,
+          html: badge,
           className: 'wiphoto-cluster-icon',
           iconSize: [diameter, diameter],
           iconAnchor: [diameter / 2, diameter / 2]
@@ -178,10 +223,16 @@ const WiPhotoMap = (() => {
         const photo = feature.properties;
         const thumbUrl = photo.thumbnail ? Utils.assetUrl(photo.thumbnail) : '';
 
+        const markerDot = document.createElement('div');
+        markerDot.className = 'wiphoto-photo-marker';
+        if (thumbUrl) {
+          markerDot.style.backgroundImage = `url("${thumbUrl.replace(/"/g, '%22')}")`;
+        } else {
+          markerDot.style.background = '#6366f1';
+        }
+
         const photoIcon = L.divIcon({
-          html: thumbUrl
-            ? `<div class="wiphoto-photo-marker" style="background-image: url('${thumbUrl}');"></div>`
-            : `<div class="wiphoto-photo-marker" style="background: #6366f1;"></div>`,
+          html: markerDot,
           className: 'wiphoto-photo-icon',
           iconSize: [32, 32],
           iconAnchor: [16, 16]
@@ -189,24 +240,21 @@ const WiPhotoMap = (() => {
 
         const photoMarker = L.marker([lat, lon], { icon: photoIcon });
 
-        // Popup HTML with zero-copy thumbnail preview
+        // Safe DOM popup with zero-copy thumbnail preview
         const zeroCopyUrl = photo.path ? Utils.assetUrl(photo.path) : thumbUrl;
-        const popupHtml = `
-          <div class="map-popup-card">
-            <img src="${thumbUrl || zeroCopyUrl}" class="map-popup-thumb" onclick="WiPhotoMap.openPhotoView('${photo.path}')" alt="${photo.filename}" />
-            <div class="map-popup-title">${photo.filename}</div>
-            <div class="map-popup-coords">${lat.toFixed(4)}, ${lon.toFixed(4)}</div>
-          </div>
-        `;
+        const popupEl = createPopupElement(photo, thumbUrl, zeroCopyUrl, lat, lon);
 
-        photoMarker.bindPopup(popupHtml, {
+        photoMarker.bindPopup(popupEl, {
           className: 'wiphoto-map-popup'
         });
 
-        // Show photo preview in sidebar on marker click
+        // Show full photo record preview in sidebar on marker click
         photoMarker.on('click', () => {
           if (typeof Sidebar !== 'undefined' && typeof Sidebar.showPreview === 'function') {
-            Sidebar.showPreview(photo);
+            const fullPhoto = (typeof Gallery !== 'undefined' && typeof Gallery.getAllImages === 'function')
+              ? (Gallery.getAllImages().find(i => i.path === photo.path) || photo)
+              : photo;
+            Sidebar.showPreview(fullPhoto);
           }
         });
 

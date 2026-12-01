@@ -1,18 +1,24 @@
 // ═══ Editor Module ═══
 
 const Editor = (() => {
+  let isInitialized = false;
   let currentImage = null;
   let operations = [];
   let historyStack = [];
   let historyIndex = -1;
   let isBeforeAfter = false;
   let updateTimer = null;
+  let previewSeq = 0;
 
   // v3: Crop State
   let activeCropRect = null;
   let _isCropActive = false;
   let cropRatio = 'free';
   let cropBox = { left: 0, top: 0, width: 0, height: 0 };
+  let cropRafId = null;
+
+  const PRESETS_STORAGE_KEY = 'wiphoto-user-presets';
+  const FORBIDDEN_PRESET_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
   // v3: Built-in Presets
   const presets = {
@@ -24,7 +30,37 @@ const Editor = (() => {
     warm: { temperature: 25, contrast: 5, vibrance: -10, saturation: 5 }
   };
 
+  function loadUserPresets() {
+    try {
+      const saved = localStorage.getItem(PRESETS_STORAGE_KEY);
+      if (!saved) return {};
+      const parsed = JSON.parse(saved);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const safe = Object.create(null);
+      for (const [k, v] of Object.entries(parsed)) {
+        if (!FORBIDDEN_PRESET_KEYS.has(k) && v && typeof v === 'object') {
+          safe[k] = v;
+        }
+      }
+      return safe;
+    } catch (err) {
+      Logger.warn('Editor', 'Failed to parse saved user presets', err);
+      return {};
+    }
+  }
+
+  function saveUserPresets(presetsMap) {
+    try {
+      localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(presetsMap));
+    } catch (err) {
+      Logger.warn('Editor', 'Failed to save user presets', err);
+    }
+  }
+
   function init() {
+    if (isInitialized) return;
+    isInitialized = true;
+
     // Slider controls
     document.querySelectorAll('.slider-control').forEach(ctrl => {
       const input = ctrl.querySelector('input[type="range"]');
@@ -90,6 +126,9 @@ const Editor = (() => {
   }
 
   function open(imageInfo) {
+    previewSeq++;
+    clearTimeout(updateTimer);
+    updateTimer = null;
     currentImage = imageInfo;
     operations = [];
     historyStack = [[]];
@@ -97,6 +136,9 @@ const Editor = (() => {
     isBeforeAfter = false;
     activeCropRect = null;
     _isCropActive = false;
+
+    const beforeAfterBtn = document.getElementById('btn-before-after');
+    if (beforeAfterBtn) beforeAfterBtn.classList.remove('active');
 
     // Reset all sliders
     document.querySelectorAll('.slider-control').forEach(ctrl => {
@@ -120,8 +162,25 @@ const Editor = (() => {
   }
 
   function close() {
+    previewSeq++;
+    clearTimeout(updateTimer);
+    updateTimer = null;
+    if (cropRafId !== null) {
+      cancelAnimationFrame(cropRafId);
+      cropRafId = null;
+    }
+    _isCropActive = false;
+    activeCropRect = null;
+    isBeforeAfter = false;
     currentImage = null;
+    document.getElementById('crop-ratio-toolbar')?.classList.add('hidden');
+    document.getElementById('crop-box')?.classList.add('hidden');
     App.switchView('gallery');
+  }
+
+  function syncCropFromOperations() {
+    const cropOp = operations.find(op => op.tool === 'crop');
+    activeCropRect = cropOp ? { ...cropOp.value } : null;
   }
 
   function setToolValue(tool, value) {
@@ -156,6 +215,7 @@ const Editor = (() => {
     if (historyIndex > 0) {
       historyIndex--;
       operations = historyStack[historyIndex].map(op => ({ ...op }));
+      syncCropFromOperations();
       syncSliders();
       scheduleUpdate();
       renderHistory();
@@ -166,6 +226,7 @@ const Editor = (() => {
     if (historyIndex < historyStack.length - 1) {
       historyIndex++;
       operations = historyStack[historyIndex].map(op => ({ ...op }));
+      syncCropFromOperations();
       syncSliders();
       scheduleUpdate();
       renderHistory();
@@ -190,21 +251,37 @@ const Editor = (() => {
 
   async function loadPreview() {
     if (!currentImage) return;
+    const seq = ++previewSeq;
+    const targetPath = currentImage.path;
 
     const imgEl = document.getElementById('editor-image');
+    if (!imgEl) return;
+
     try {
       imgEl.onload = () => {
+        if (seq !== previewSeq || !currentImage) return;
         applyVisualCropPreview();
       };
 
-      if (operations.length === 0) {
-        const fullPath = await API.loadFullImage(currentImage.path, 2000);
-        imgEl.src = Utils.assetUrl(fullPath);
+      const nonCropOps = operations.filter(op => op.tool !== 'crop');
+      let nextUrl;
+      if (nonCropOps.length === 0) {
+        const fullPath = await API.loadFullImage(targetPath, 2000);
+        if (seq !== previewSeq || !currentImage || currentImage.path !== targetPath) return;
+        nextUrl = Utils.assetUrl(fullPath);
       } else {
-        const editedPath = await API.applyEdit(currentImage.path, operations, 2000);
-        imgEl.src = Utils.assetUrl(editedPath);
+        const editedPath = await API.applyEdit(targetPath, nonCropOps, 2000);
+        if (seq !== previewSeq || !currentImage || currentImage.path !== targetPath) return;
+        nextUrl = Utils.assetUrl(editedPath);
+      }
+
+      if (imgEl.src === nextUrl) {
+        applyVisualCropPreview();
+      } else {
+        imgEl.src = nextUrl;
       }
     } catch (e) {
+      if (seq !== previewSeq) return;
       Utils.toast(`Ошибка: ${e}`, 'error');
     }
   }
@@ -215,9 +292,18 @@ const Editor = (() => {
     if (btn) btn.classList.toggle('active', isBeforeAfter);
 
     if (isBeforeAfter && currentImage) {
-      API.loadFullImage(currentImage.path, 2000).then(fullPath => {
-        document.getElementById('editor-image').src = Utils.assetUrl(fullPath);
-      });
+      const seq = ++previewSeq;
+      const targetPath = currentImage.path;
+      API.loadFullImage(targetPath, 2000)
+        .then(fullPath => {
+          if (seq !== previewSeq || !isBeforeAfter || !currentImage || currentImage.path !== targetPath) return;
+          const imgEl = document.getElementById('editor-image');
+          if (imgEl) imgEl.src = Utils.assetUrl(fullPath);
+        })
+        .catch(e => {
+          if (seq !== previewSeq) return;
+          Utils.toast(`Ошибка: ${e}`, 'error');
+        });
     } else {
       loadPreview();
     }
@@ -300,6 +386,7 @@ const Editor = (() => {
   function goToHistoryIndex(idx) {
     historyIndex = idx;
     operations = historyStack[idx].map(op => ({ ...op }));
+    syncCropFromOperations();
     syncSliders();
     loadPreview();
     renderHistory();
@@ -310,7 +397,7 @@ const Editor = (() => {
     const preset = presets[name];
     if (!preset) return;
 
-    const nonSliderTools = ['rotate', 'flip_h', 'flip_v'];
+    const nonSliderTools = ['rotate', 'flip_h', 'flip_v', 'crop'];
     operations = operations.filter(op => nonSliderTools.includes(op.tool));
 
     for (const [tool, value] of Object.entries(preset)) {
@@ -326,8 +413,14 @@ const Editor = (() => {
   }
 
   function saveCustomPreset() {
-    const name = prompt('Введите имя для нового пресета:');
-    if (!name) return;
+    const rawName = prompt('Введите имя для нового пресета:');
+    const name = rawName ? rawName.trim() : '';
+    if (!name || FORBIDDEN_PRESET_KEYS.has(name)) {
+      if (rawName !== null && FORBIDDEN_PRESET_KEYS.has(name)) {
+        Utils.toast('Недопустимое имя пресета', 'warning');
+      }
+      return;
+    }
 
     const sliderTools = [
       'exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks',
@@ -341,10 +434,9 @@ const Editor = (() => {
       }
     });
 
-    const saved = localStorage.getItem('wiphoto-user-presets');
-    const presetsMap = saved ? JSON.parse(saved) : {};
+    const presetsMap = loadUserPresets();
     presetsMap[name] = presetData;
-    localStorage.setItem('wiphoto-user-presets', JSON.stringify(presetsMap));
+    saveUserPresets(presetsMap);
 
     Utils.toast(`Пресет "${name}" сохранен`, 'success');
     renderCustomPresetsList();
@@ -355,10 +447,7 @@ const Editor = (() => {
     if (!container) return;
     container.innerHTML = '';
 
-    const saved = localStorage.getItem('wiphoto-user-presets');
-    if (!saved) return;
-
-    const presetsMap = JSON.parse(saved);
+    const presetsMap = loadUserPresets();
     const keys = Object.keys(presetsMap);
 
     keys.forEach(key => {
@@ -387,11 +476,12 @@ const Editor = (() => {
   }
 
   function applyCustomPreset(name, presetData) {
-    const nonSliderTools = ['rotate', 'flip_h', 'flip_v'];
+    if (!presetData || typeof presetData !== 'object') return;
+    const nonSliderTools = ['rotate', 'flip_h', 'flip_v', 'crop'];
     operations = operations.filter(op => nonSliderTools.includes(op.tool));
 
     for (const [tool, value] of Object.entries(presetData)) {
-      if (value !== 0) {
+      if (typeof value === 'number' && !isNaN(value) && value !== 0) {
         operations.push({ tool, value });
       }
     }
@@ -403,26 +493,31 @@ const Editor = (() => {
   }
 
   function deleteCustomPreset(name) {
-    const saved = localStorage.getItem('wiphoto-user-presets');
-    if (!saved) return;
-    const presetsMap = JSON.parse(saved);
+    const presetsMap = loadUserPresets();
+    if (!Object.prototype.hasOwnProperty.call(presetsMap, name)) return;
     delete presetsMap[name];
-    localStorage.setItem('wiphoto-user-presets', JSON.stringify(presetsMap));
+    saveUserPresets(presetsMap);
     renderCustomPresetsList();
     Utils.toast(`Пресет "${name}" удален`, 'success');
   }
 
   // ─── v3: Crop Visual Control ───
-  function startCrop() {
-    _isCropActive = true;
-    document.getElementById('crop-ratio-toolbar')?.classList.remove('hidden');
-    
-    const cropBoxEl = document.getElementById('crop-box');
-    cropBoxEl?.classList.remove('hidden');
+  function getEffectiveImageDimensions(imgEl) {
+    const w = (imgEl && imgEl.naturalWidth > 0) ? imgEl.naturalWidth : (currentImage?.width || 0);
+    const h = (imgEl && imgEl.naturalHeight > 0) ? imgEl.naturalHeight : (currentImage?.height || 0);
+    return { width: w, height: h };
+  }
 
+  function startCrop() {
     const imgEl = document.getElementById('editor-image');
     const wrapper = document.getElementById('editor-canvas-wrapper');
     if (!imgEl || !wrapper) return;
+
+    _isCropActive = true;
+    document.getElementById('crop-ratio-toolbar')?.classList.remove('hidden');
+
+    const cropBoxEl = document.getElementById('crop-box');
+    cropBoxEl?.classList.remove('hidden');
 
     // Temporarily reset crop styles to show full image for crop adjustment
     wrapper.style.width = '';
@@ -441,10 +536,18 @@ const Editor = (() => {
     });
     cropRatio = 'free';
 
-    const w = imgEl.clientWidth * 0.8;
-    const h = imgEl.clientHeight * 0.8;
-    const left = (imgEl.clientWidth - w) / 2;
-    const top = (imgEl.clientHeight - h) / 2;
+    const cw = imgEl.clientWidth;
+    const ch = imgEl.clientHeight;
+    if (!cw || !ch) {
+      cropBox = { left: 0, top: 0, width: 0, height: 0 };
+      applyCropBoxStyles();
+      return;
+    }
+
+    const w = cw * 0.8;
+    const h = ch * 0.8;
+    const left = (cw - w) / 2;
+    const top = (ch - h) / 2;
 
     cropBox = { left, top, width: w, height: h };
     applyCropBoxStyles();
@@ -453,9 +556,16 @@ const Editor = (() => {
   function confirmCrop() {
     const imgEl = document.getElementById('editor-image');
     if (!imgEl || !currentImage) return;
+    if (!imgEl.clientWidth || !imgEl.clientHeight) {
+      Utils.toast('Изображение ещё загружается', 'warning');
+      return;
+    }
 
-    const scaleX = currentImage.width / imgEl.clientWidth;
-    const scaleY = currentImage.height / imgEl.clientHeight;
+    const dims = getEffectiveImageDimensions(imgEl);
+    if (!dims.width || !dims.height) return;
+
+    const scaleX = dims.width / imgEl.clientWidth;
+    const scaleY = dims.height / imgEl.clientHeight;
 
     activeCropRect = {
       x: Math.round(cropBox.left * scaleX),
@@ -465,10 +575,10 @@ const Editor = (() => {
     };
 
     // Clamp
-    activeCropRect.x = Math.max(0, Math.min(activeCropRect.x, currentImage.width));
-    activeCropRect.y = Math.max(0, Math.min(activeCropRect.y, currentImage.height));
-    activeCropRect.width = Math.max(20, Math.min(activeCropRect.width, currentImage.width - activeCropRect.x));
-    activeCropRect.height = Math.max(20, Math.min(activeCropRect.height, currentImage.height - activeCropRect.y));
+    activeCropRect.x = Math.max(0, Math.min(activeCropRect.x, dims.width - 20));
+    activeCropRect.y = Math.max(0, Math.min(activeCropRect.y, dims.height - 20));
+    activeCropRect.width = Math.max(20, Math.min(activeCropRect.width, dims.width - activeCropRect.x));
+    activeCropRect.height = Math.max(20, Math.min(activeCropRect.height, dims.height - activeCropRect.y));
 
     // Register a crop step in operations history
     const existingIdx = operations.findIndex(op => op.tool === 'crop');
@@ -485,6 +595,10 @@ const Editor = (() => {
 
   function cancelCrop() {
     _isCropActive = false;
+    if (cropRafId !== null) {
+      cancelAnimationFrame(cropRafId);
+      cropRafId = null;
+    }
     document.getElementById('crop-ratio-toolbar')?.classList.add('hidden');
     document.getElementById('crop-box')?.classList.add('hidden');
     applyVisualCropPreview();
@@ -499,6 +613,15 @@ const Editor = (() => {
     el.style.height = `${cropBox.height}px`;
   }
 
+  function scheduleCropBoxRender() {
+    if (cropRafId === null) {
+      cropRafId = requestAnimationFrame(() => {
+        cropRafId = null;
+        applyCropBoxStyles();
+      });
+    }
+  }
+
   function applyVisualCropPreview() {
     const wrapper = document.getElementById('editor-canvas-wrapper');
     const imgEl = document.getElementById('editor-image');
@@ -508,13 +631,17 @@ const Editor = (() => {
     const cropOp = operations.find(op => op.tool === 'crop');
     const crop = cropOp ? cropOp.value : null;
 
-    if (crop) {
+    if (crop && !_isCropActive) {
       const container = document.getElementById('editor-canvas');
-      const containerW = container.clientWidth - 32;
-      const containerH = container.clientHeight - 32;
+      if (!container) return;
+      const containerW = Math.max(1, container.clientWidth - 32);
+      const containerH = Math.max(1, container.clientHeight - 32);
+
+      const dims = getEffectiveImageDimensions(imgEl);
+      if (!dims.width || !dims.height) return;
 
       // Calculate fitted size of the full image in the container
-      const imgRatio = currentImage.width / currentImage.height;
+      const imgRatio = dims.width / dims.height;
       const containerRatio = containerW / containerH;
 
       let displayW, displayH;
@@ -526,9 +653,9 @@ const Editor = (() => {
         displayW = containerH * imgRatio;
       }
 
-      const scaleX = displayW / currentImage.width;
-      const scaleY = displayH / currentImage.height;
-      
+      const scaleX = displayW / dims.width;
+      const scaleY = displayH / dims.height;
+
       const w = crop.width * scaleX;
       const h = crop.height * scaleY;
       const left = crop.x * scaleX;
@@ -559,12 +686,14 @@ const Editor = (() => {
   function updateCropBoxRatio() {
     if (cropRatio === 'free') return;
     const ratio = parseFloat(cropRatio);
+    if (!ratio || !isFinite(ratio)) return;
 
     const imgEl = document.getElementById('editor-image');
     if (!imgEl) return;
 
     const maxW = imgEl.clientWidth;
     const maxH = imgEl.clientHeight;
+    if (!maxW || !maxH) return;
 
     let w = cropBox.width;
     let h = w / ratio;
@@ -576,8 +705,8 @@ const Editor = (() => {
     cropBox.width = w;
     cropBox.height = h;
 
-    if (cropBox.left + w > maxW) cropBox.left = maxW - w;
-    if (cropBox.top + h > maxH) cropBox.top = maxH - h;
+    if (cropBox.left + w > maxW) cropBox.left = Math.max(0, maxW - w);
+    if (cropBox.top + h > maxH) cropBox.top = Math.max(0, maxH - h);
 
     applyCropBoxStyles();
   }
@@ -600,6 +729,7 @@ const Editor = (() => {
       if (!imgEl) return;
       const maxW = imgEl.clientWidth;
       const maxH = imgEl.clientHeight;
+      if (!maxW || !maxH) return;
 
       const onMouseMove = (ev) => {
         const dx = ev.clientX - startX;
@@ -608,17 +738,22 @@ const Editor = (() => {
         let newLeft = Math.max(0, startLeft + dx);
         let newTop = Math.max(0, startTop + dy);
 
-        if (newLeft + cropBox.width > maxW) newLeft = maxW - cropBox.width;
-        if (newTop + cropBox.height > maxH) newTop = maxH - cropBox.height;
+        if (newLeft + cropBox.width > maxW) newLeft = Math.max(0, maxW - cropBox.width);
+        if (newTop + cropBox.height > maxH) newTop = Math.max(0, maxH - cropBox.height);
 
         cropBox.left = newLeft;
         cropBox.top = newTop;
-        applyCropBoxStyles();
+        scheduleCropBoxRender();
       };
 
       const onMouseUp = () => {
         document.removeEventListener('mousemove', onMouseMove);
         document.removeEventListener('mouseup', onMouseUp);
+        if (cropRafId !== null) {
+          cancelAnimationFrame(cropRafId);
+          cropRafId = null;
+        }
+        applyCropBoxStyles();
       };
 
       document.addEventListener('mousemove', onMouseMove);
@@ -643,6 +778,7 @@ const Editor = (() => {
         if (!imgEl) return;
         const maxW = imgEl.clientWidth;
         const maxH = imgEl.clientHeight;
+        if (!maxW || !maxH) return;
 
         const onMouseMove = (ev) => {
           const dx = ev.clientX - startX;
@@ -655,59 +791,60 @@ const Editor = (() => {
 
           // Vertical resizing
           if (type.includes('n')) {
-            const potentialTop = startTop + dy;
-            if (potentialTop >= 0 && potentialTop < startTop + startHeight - 20) {
-              newTop = potentialTop;
-              newHeight = startHeight - dy;
-            }
+            const potentialTop = Math.max(0, Math.min(startTop + dy, startTop + startHeight - 20));
+            newHeight = startTop + startHeight - potentialTop;
+            newTop = potentialTop;
           }
           if (type.includes('s')) {
-            const potentialHeight = startHeight + dy;
-            if (potentialHeight > 20 && startTop + potentialHeight <= maxH) {
-              newHeight = potentialHeight;
-            }
+            const potentialHeight = Math.max(20, Math.min(startHeight + dy, maxH - startTop));
+            newHeight = potentialHeight;
           }
 
           // Horizontal resizing
           if (type.includes('w')) {
-            const potentialLeft = startLeft + dx;
-            if (potentialLeft >= 0 && potentialLeft < startLeft + startWidth - 20) {
-              newLeft = potentialLeft;
-              newWidth = startWidth - dx;
-            }
+            const potentialLeft = Math.max(0, Math.min(startLeft + dx, startLeft + startWidth - 20));
+            newWidth = startLeft + startWidth - potentialLeft;
+            newLeft = potentialLeft;
           }
           if (type.includes('e')) {
-            const potentialWidth = startWidth + dx;
-            if (potentialWidth > 20 && startLeft + potentialWidth <= maxW) {
-              newWidth = potentialWidth;
-            }
+            const potentialWidth = Math.max(20, Math.min(startWidth + dx, maxW - startLeft));
+            newWidth = potentialWidth;
           }
 
           // Aspect ratio lock
           if (cropRatio !== 'free') {
             const ratio = parseFloat(cropRatio);
-            if (type === 'e' || type === 'w' || type === 'ne' || type === 'se') {
-              newHeight = newWidth / ratio;
-              if (newTop + newHeight > maxH) {
-                newHeight = maxH - newTop;
-                newWidth = newHeight * ratio;
-              }
-            } else {
-              newWidth = newHeight * ratio;
-              if (newLeft + newWidth > maxW) {
-                newWidth = maxW - newLeft;
+            if (ratio && isFinite(ratio)) {
+              if (type === 'e' || type === 'w' || type === 'ne' || type === 'se') {
                 newHeight = newWidth / ratio;
+                if (newTop + newHeight > maxH) {
+                  newHeight = maxH - newTop;
+                  newWidth = newHeight * ratio;
+                }
+              } else {
+                newWidth = newHeight * ratio;
+                if (newLeft + newWidth > maxW) {
+                  newWidth = maxW - newLeft;
+                  newHeight = newWidth / ratio;
+                }
               }
+              newWidth = Math.max(20, newWidth);
+              newHeight = Math.max(20, newHeight);
             }
           }
 
           cropBox = { left: newLeft, top: newTop, width: newWidth, height: newHeight };
-          applyCropBoxStyles();
+          scheduleCropBoxRender();
         };
 
         const onMouseUp = () => {
           document.removeEventListener('mousemove', onMouseMove);
           document.removeEventListener('mouseup', onMouseUp);
+          if (cropRafId !== null) {
+            cancelAnimationFrame(cropRafId);
+            cropRafId = null;
+          }
+          applyCropBoxStyles();
         };
 
         document.addEventListener('mousemove', onMouseMove);
@@ -716,7 +853,16 @@ const Editor = (() => {
     });
   }
 
-  return { init, open, close, undo, redo, saveImage };
+  return {
+    init,
+    open,
+    close,
+    undo,
+    redo,
+    saveImage,
+    isCropActive: () => _isCropActive,
+    cancelCrop,
+  };
 })();
 
 window.Editor = Editor;

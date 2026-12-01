@@ -1,12 +1,16 @@
 // ═══ Recycle Bin (Trash) Module ═══
 
 const Trash = (() => {
+  let isInitialized = false;
+  let loadSeq = 0;
   const modal = () => document.getElementById('modal-trash');
   const listEl = () => document.getElementById('trash-list');
 
   function init() {
+    if (isInitialized) return;
+    isInitialized = true;
     document.getElementById('btn-empty-trash')?.addEventListener('click', empty);
-    
+
     // Close modal triggers
     document.querySelectorAll('[data-close="modal-trash"]').forEach(btn => {
       btn.addEventListener('click', close);
@@ -38,10 +42,12 @@ const Trash = (() => {
   async function load() {
     const list = listEl();
     if (!list) return;
+    const seq = ++loadSeq;
     list.innerHTML = '<div style="color:var(--text-muted);font-size:var(--font-size-sm);padding:12px;text-align:center;">Загрузка корзины...</div>';
 
     try {
       const items = await API.listTrash();
+      if (seq !== loadSeq) return;
       list.innerHTML = '';
 
       if (items.length === 0) {
@@ -90,7 +96,12 @@ const Trash = (() => {
       });
       list.appendChild(fragment);
     } catch (err) {
-      list.innerHTML = `<div class="trash-error-msg">Ошибка: ${err}</div>`;
+      if (seq !== loadSeq) return;
+      list.textContent = '';
+      list.appendChild(Utils.el('div', {
+        className: 'trash-error-msg',
+        textContent: `Ошибка: ${err}`
+      }));
     }
   }
 

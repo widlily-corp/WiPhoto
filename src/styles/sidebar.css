@@ -366,7 +366,7 @@
 
 .folder-tree-item.drag-over {
   background: var(--bg-hover) !important;
-  outline: 1.5px dashed var(--accent-color) !important;
+  outline: 1.5px dashed var(--accent-primary) !important;
 }
 
 .folder-tree-children {
