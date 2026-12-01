@@ -15,6 +15,65 @@ const Gallery = (() => {
   let currentFolderFilter = '';  // v3: folder-level filtering
   let currentTagFilter = '';     // v3: tag filtering
   let semanticPathScoreMap = null; // Map<path, score> for CLIP semantic search
+  let cachedFilteredBytes = 0;
+  let scanRefreshTimer = null;
+
+  // Deduplicated bounded-concurrency thumbnail fetch queue
+  const MAX_CONCURRENT_THUMBS = 6;
+  const thumbQueue = [];
+  const inFlightThumbs = new Map();
+  let activeThumbFetches = 0;
+
+  function pumpThumbQueue() {
+    while (activeThumbFetches < MAX_CONCURRENT_THUMBS && thumbQueue.length > 0) {
+      const task = thumbQueue.shift();
+      const stillVisible = Array.from(task.cards).some(c => c && c.dataset && c.dataset.path === task.path);
+      if (!stillVisible) {
+        inFlightThumbs.delete(task.path);
+        task.resolve(null);
+        continue;
+      }
+
+      activeThumbFetches++;
+      API.getThumbnail(task.path)
+        .then(res => task.resolve(res))
+        .catch(err => task.reject(err))
+        .finally(() => {
+          activeThumbFetches--;
+          inFlightThumbs.delete(task.path);
+          pumpThumbQueue();
+        });
+    }
+  }
+
+  function requestThumbnail(path, card) {
+    if (!path || typeof API === 'undefined' || typeof API.getThumbnail !== 'function') {
+      return Promise.resolve(null);
+    }
+    if (inFlightThumbs.has(path)) {
+      const existing = inFlightThumbs.get(path);
+      if (card) existing.cards.add(card);
+      return existing.promise;
+    }
+
+    let resolveFn;
+    let rejectFn;
+    const promise = new Promise((resolve, reject) => {
+      resolveFn = resolve;
+      rejectFn = reject;
+    });
+    const entry = {
+      path,
+      cards: new Set(card ? [card] : []),
+      promise,
+      resolve: resolveFn,
+      reject: rejectFn,
+    };
+    inFlightThumbs.set(path, entry);
+    thumbQueue.push(entry);
+    pumpThumbQueue();
+    return promise;
+  }
 
   const grid = () => document.getElementById('gallery-grid');
   const emptyState = () => document.getElementById('gallery-empty');
@@ -142,16 +201,43 @@ const Gallery = (() => {
 
     // Click outside to deselect
     grid().addEventListener('click', (e) => {
-      if (e.target === grid() || e.target.classList.contains('vgrid-spacer-top') || e.target.classList.contains('vgrid-spacer-bottom')) {
+      if (
+        e.target === grid()
+        || e.target.classList.contains('vgrid-content')
+        || e.target.classList.contains('vgrid-spacer-top')
+        || e.target.classList.contains('vgrid-spacer-bottom')
+      ) {
         clearSelection();
+        updateStatusBar();
+        if (typeof Sidebar !== 'undefined') {
+          Sidebar.clearPreview();
+        }
       }
     });
   }
 
+  function scheduleScanRefresh() {
+    if (scanRefreshTimer) return;
+    scanRefreshTimer = setTimeout(() => {
+      scanRefreshTimer = null;
+      updateBadges();
+      applyFilters();
+      if (typeof Sidebar !== 'undefined') {
+        Sidebar.updateLibraryStats(allImages);
+      }
+    }, 450);
+  }
+
   function setImages(images) {
     Logger.debug('Gallery', "setImages called with: " + images.length + " images");
+    if (scanRefreshTimer) {
+      clearTimeout(scanRefreshTimer);
+      scanRefreshTimer = null;
+    }
     allImages = images;
     selectedPaths.clear();
+    lastSelectedIndex = -1;
+    selectionAnchorIndex = -1;
     semanticPathScoreMap = null;
     updateBadges();
     applyFilters();
@@ -164,18 +250,12 @@ const Gallery = (() => {
 
   function addImage(info) {
     allImages.push(info);
-    applyFilters();
-    if (typeof Sidebar !== 'undefined') {
-      Sidebar.updateLibraryStats(allImages);
-    }
+    scheduleScanRefresh();
   }
 
   function addImageBatch(batch) {
     allImages.push(...batch);
-    applyFilters();
-    if (typeof Sidebar !== 'undefined') {
-      Sidebar.updateLibraryStats(allImages);
-    }
+    scheduleScanRefresh();
   }
 
   function setSemanticSearchResults(results) {
@@ -197,12 +277,25 @@ const Gallery = (() => {
       const el = document.getElementById(id);
       if (el) el.textContent = count;
     };
+    let faces = 0;
+    let videos = 0;
+    let raw = 0;
+    let gps = 0;
+    let rated = 0;
+    for (let i = 0; i < allImages.length; i++) {
+      const img = allImages[i];
+      if (img.faces_count > 0) faces++;
+      if (img.is_video) videos++;
+      if (img.is_raw) raw++;
+      if (img.gps_location) gps++;
+      if (img.rating > 0) rated++;
+    }
     set('badge-all', allImages.length);
-    set('badge-faces', allImages.filter(i => i.faces_count > 0).length);
-    set('badge-videos', allImages.filter(i => i.is_video).length);
-    set('badge-raw', allImages.filter(i => i.is_raw).length);
-    set('badge-gps', allImages.filter(i => i.gps_location).length);
-    set('badge-rated', allImages.filter(i => i.rating > 0).length);
+    set('badge-faces', faces);
+    set('badge-videos', videos);
+    set('badge-raw', raw);
+    set('badge-gps', gps);
+    set('badge-rated', rated);
   }
 
   function applyFilters() {
@@ -213,9 +306,12 @@ const Gallery = (() => {
       images = images.filter(i => semanticPathScoreMap.has(i.path));
     }
 
-    // Folder filter (v3)
+    // Folder filter (v3) — normalized for Windows drive roots & case-insensitivity
     if (currentFolderFilter) {
       images = images.filter(i => {
+        if (typeof Utils !== 'undefined' && typeof Utils.isSameOrSubpath === 'function') {
+          return Utils.isSameOrSubpath(Utils.getDirname(i.path), currentFolderFilter);
+        }
         const sep = i.path.includes('/') ? '/' : '\\';
         const dir = i.path.substring(0, i.path.lastIndexOf(sep));
         return dir === currentFolderFilter || dir.startsWith(currentFolderFilter + sep);
@@ -287,6 +383,26 @@ const Gallery = (() => {
     }
 
     filteredImages = images;
+    let totalBytes = 0;
+    if (selectedPaths.size > 0) {
+      const visiblePaths = new Set();
+      for (let i = 0; i < filteredImages.length; i++) {
+        const img = filteredImages[i];
+        visiblePaths.add(img.path);
+        totalBytes += img.file_size || 0;
+      }
+      for (const p of Array.from(selectedPaths)) {
+        if (!visiblePaths.has(p)) {
+          selectedPaths.delete(p);
+        }
+      }
+    } else {
+      for (let i = 0; i < filteredImages.length; i++) {
+        totalBytes += filteredImages[i].file_size || 0;
+      }
+    }
+    cachedFilteredBytes = totalBytes;
+
     Logger.debug('Gallery', "applyFilters: filteredImages count: " + filteredImages.length);
     renderGrid();
     if (typeof Tags !== 'undefined') {
@@ -300,6 +416,7 @@ const Gallery = (() => {
 
     if (filteredImages.length === 0) {
       Logger.debug('Gallery', "renderGrid: emptyState shown");
+      VirtualGrid.setItems([], thumbSize);
       emptyState().classList.remove('hidden');
       grid().classList.add('hidden');
       updateStatusBar();
@@ -317,15 +434,24 @@ const Gallery = (() => {
   }
 
   function updateCardImage(card, img) {
+    const expectedPath = img.path;
+    card.dataset.path = expectedPath;
+    delete card.dataset.retryThumb;
+    delete card.dataset.fallbackAttempted;
+
     let imgEl = card.querySelector('.thumb-img');
     if (!imgEl) {
       imgEl = Utils.el('img', { className: 'thumb-img' });
       card.insertBefore(imgEl, card.firstChild);
     }
 
+    imgEl.onload = null;
+    imgEl.onerror = null;
+
     let placeholderEl = card.querySelector('.thumb-placeholder');
 
     const showPlaceholder = (text) => {
+      if (card.dataset.path !== expectedPath) return;
       imgEl.style.display = 'none';
       if (!placeholderEl) {
         placeholderEl = Utils.el('div', { className: 'thumb-placeholder' }, [
@@ -341,6 +467,7 @@ const Gallery = (() => {
     };
 
     const hidePlaceholder = () => {
+      if (card.dataset.path !== expectedPath) return;
       imgEl.style.display = 'block';
       if (placeholderEl) {
         placeholderEl.style.display = 'none';
@@ -351,37 +478,43 @@ const Gallery = (() => {
     const fallbackText = img.is_raw ? 'RAW' : (img.is_video ? 'VIDEO' : 'NO PREVIEW');
 
     imgEl.onerror = () => {
-      // 1. If thumbnail failed on standard image, fallback to original path
-      const directUrl = img.path ? Utils.assetUrl(img.path) : '';
-      if (directUrl && imgEl.src !== directUrl && !img.is_raw && !img.is_video) {
-        imgEl.src = directUrl;
-        return;
+      if (card.dataset.path !== expectedPath) return;
+
+      // 1. If thumbnail failed on standard image, fallback to original path once
+      if (!card.dataset.fallbackAttempted && img.path && !img.is_raw && !img.is_video) {
+        card.dataset.fallbackAttempted = '1';
+        const directUrl = Utils.assetUrl(img.path);
+        if (directUrl && imgEl.src !== directUrl) {
+          imgEl.src = directUrl;
+          return;
+        }
       }
 
       // 2. If thumbnail failed or is missing, asynchronously request on-demand generation from backend
       if (img.path && !card.dataset.retryThumb) {
         card.dataset.retryThumb = '1';
-        if (typeof API !== 'undefined' && typeof API.getThumbnail === 'function') {
-          API.getThumbnail(img.path)
-            .then(thumbPath => {
-              if (thumbPath) {
-                img.thumbnail = thumbPath;
-                imgEl.src = Utils.assetUrl(thumbPath);
-              } else {
-                showPlaceholder(fallbackText);
-              }
-            })
-            .catch(() => {
+        requestThumbnail(expectedPath, card)
+          .then(thumbPath => {
+            if (card.dataset.path !== expectedPath) return;
+            if (thumbPath) {
+              img.thumbnail = thumbPath;
+              imgEl.src = Utils.assetUrl(thumbPath);
+            } else {
               showPlaceholder(fallbackText);
-            });
-          return;
-        }
+            }
+          })
+          .catch(() => {
+            if (card.dataset.path !== expectedPath) return;
+            showPlaceholder(fallbackText);
+          });
+        return;
       }
 
       showPlaceholder(fallbackText);
     };
 
     imgEl.onload = () => {
+      if (card.dataset.path !== expectedPath) return;
       hidePlaceholder();
     };
 
@@ -393,30 +526,29 @@ const Gallery = (() => {
       imgEl.src = Utils.assetUrl(targetSrc);
     } else if (img.path) {
       // For RAW/video without pre-generated thumbnail, show placeholder and fetch asynchronously
+      imgEl.removeAttribute('src');
       showPlaceholder(fallbackText);
-      if (typeof API !== 'undefined' && typeof API.getThumbnail === 'function') {
-        API.getThumbnail(img.path)
-          .then(thumbPath => {
-            if (thumbPath) {
-              img.thumbnail = thumbPath;
-              imgEl.src = Utils.assetUrl(thumbPath);
-            }
-          })
-          .catch(() => {
-            showPlaceholder(fallbackText);
-          });
-      }
+      card.dataset.retryThumb = '1';
+      requestThumbnail(expectedPath, card)
+        .then(thumbPath => {
+          if (card.dataset.path !== expectedPath) return;
+          if (thumbPath) {
+            img.thumbnail = thumbPath;
+            imgEl.src = Utils.assetUrl(thumbPath);
+          }
+        })
+        .catch(() => {
+          if (card.dataset.path !== expectedPath) return;
+          showPlaceholder(fallbackText);
+        });
     } else {
-      imgEl.src = '';
+      imgEl.removeAttribute('src');
       showPlaceholder(fallbackText);
     }
   }
 
-  function updateRecycledCard(card, img) {
-    // 1. Image & Fallback Placeholder
-    updateCardImage(card, img);
-
-    // 2. Video play indicator
+  function updateCardOverlays(card, img) {
+    // Video play indicator
     let videoPlayEl = card.querySelector('.thumb-badge-video-play');
     if (img.is_video) {
       if (!videoPlayEl) {
@@ -427,7 +559,7 @@ const Gallery = (() => {
       videoPlayEl.remove();
     }
 
-    // 3. Overlay & filename
+    // Overlay & filename
     let filenameEl = card.querySelector('.thumb-filename');
     if (filenameEl) {
       filenameEl.textContent = img.filename;
@@ -441,7 +573,7 @@ const Gallery = (() => {
       overlay.appendChild(filenameEl);
     }
 
-    // 4. Rating
+    // Rating
     let ratingEl = card.querySelector('.thumb-rating');
     if (img.rating > 0) {
       if (!ratingEl) {
@@ -456,7 +588,7 @@ const Gallery = (() => {
       ratingEl.remove();
     }
 
-    // 5. Color label
+    // Color label
     let colorEl = card.querySelector('.thumb-color-label');
     if (img.color_label) {
       if (!colorEl) {
@@ -468,7 +600,7 @@ const Gallery = (() => {
       colorEl.remove();
     }
 
-    // 6. Flag indicator
+    // Flag indicator
     let flagEl = card.querySelector('.thumb-flag');
     if (img.flag_status) {
       const flagChar = img.flag_status === 'picked' ? '✓' : '✗';
@@ -483,7 +615,7 @@ const Gallery = (() => {
       flagEl.remove();
     }
 
-    // 7. Badges
+    // Badges
     let badgesEl = card.querySelector('.thumb-badges');
     if (badgesEl) badgesEl.remove();
 
@@ -514,67 +646,8 @@ const Gallery = (() => {
     card.setAttribute('tabindex', '0');
     card.setAttribute('aria-label', img.filename);
 
-    if (recycledCard) {
-      updateRecycledCard(card, img);
-      return card;
-    }
-
-    // Thumbnail image & Fallback Placeholder
     updateCardImage(card, img);
-
-    // Video play indicator overlay
-    if (img.is_video) {
-      card.appendChild(Utils.el('div', {
-        className: 'thumb-badge-video-play',
-        textContent: '▶'
-      }));
-    }
-
-    // Overlay (contains filename, visible on hover/selection)
-    const overlay = Utils.el('div', { className: 'thumb-overlay' });
-    overlay.appendChild(Utils.el('div', { className: 'thumb-filename', textContent: img.filename }));
-    card.appendChild(overlay);
-
-    // Rating (bottom-left)
-    if (img.rating > 0) {
-      const ratingEl = Utils.el('div', { className: 'thumb-rating' });
-      for (let r = 0; r < img.rating; r++) {
-        ratingEl.appendChild(Utils.el('span', { className: 'thumb-star', textContent: '★' }));
-      }
-      card.appendChild(ratingEl);
-    }
-
-    // Color label (top-left)
-    if (img.color_label) {
-      card.appendChild(Utils.el('div', { className: `thumb-color-label ${img.color_label}` }));
-    }
-
-    // Flag indicator (top-left offset)
-    if (img.flag_status) {
-      const flagChar = img.flag_status === 'picked' ? '✓' : '✗';
-      const flagStyle = img.flag_status === 'picked' ? 'color: var(--flag-picked, #10b981)' : 'color: var(--flag-rejected, #ef4444)';
-      card.appendChild(Utils.el('span', {
-        className: 'thumb-flag',
-        style: flagStyle,
-        textContent: flagChar
-      }));
-    }
-
-    // Badges (top-right)
-    const badges = Utils.el('div', { className: 'thumb-badges' });
-    if (img.is_best_in_group) {
-      badges.appendChild(Utils.el('span', { className: 'thumb-badge-best', textContent: '★' }));
-    } else if (img.group_id) {
-      badges.appendChild(Utils.el('span', { className: 'thumb-badge-dup', textContent: '⊞' }));
-    }
-    if (img.is_raw) {
-      badges.appendChild(Utils.el('span', { className: 'thumb-badge-raw', textContent: 'RAW' }));
-    }
-    if (img.is_video) {
-      badges.appendChild(Utils.el('span', { className: 'thumb-badge-video', textContent: 'VID' }));
-    }
-    if (badges.children.length) card.appendChild(badges);
-
+    updateCardOverlays(card, img);
     return card;
   }
 
@@ -654,7 +727,13 @@ const Gallery = (() => {
   function clearSelection() {
     selectedPaths.clear();
     selectionAnchorIndex = -1;
-    grid().querySelectorAll('.thumb-card.selected').forEach(c => c.classList.remove('selected'));
+    if (typeof VirtualGrid !== 'undefined' && typeof VirtualGrid.getActiveCards === 'function') {
+      for (const card of VirtualGrid.getActiveCards().values()) {
+        card.classList.remove('selected');
+      }
+    } else if (grid()) {
+      grid().querySelectorAll('.thumb-card.selected').forEach(c => c.classList.remove('selected'));
+    }
   }
 
   
@@ -770,10 +849,12 @@ const Gallery = (() => {
     }
     // Total size
     if (total > 0) {
-      const totalBytes = filteredImages.reduce((acc, i) => acc + (i.file_size || 0), 0);
-      parts.push(Utils.formatSize(totalBytes));
+      parts.push(Utils.formatSize(cachedFilteredBytes));
     }
-    document.getElementById('status-text').textContent = parts.join(' │ ');
+    const statusEl = document.getElementById('status-text');
+    if (statusEl) {
+      statusEl.textContent = parts.join(' │ ');
+    }
 
     // Update Contextual Action Bar
     const contextualBar = document.getElementById('contextual-bar');
@@ -789,46 +870,85 @@ const Gallery = (() => {
     contextualBar.classList.remove('hidden');
   }
 
+  function patchVisibleSelectedCards(updatedImages) {
+    if (typeof VirtualGrid === 'undefined' || typeof VirtualGrid.getActiveCards !== 'function') return;
+    const byPath = new Map(updatedImages.map(img => [img.path, img]));
+    for (const card of VirtualGrid.getActiveCards().values()) {
+      const img = byPath.get(card.dataset.path);
+      if (img) {
+        card.classList.toggle('picked', img.flag_status === 'picked');
+        card.classList.toggle('rejected', img.flag_status === 'rejected');
+        updateCardOverlays(card, img);
+      }
+    }
+  }
+
   function setRating(rating) {
-    getSelectedImages().forEach(img => {
+    const selected = getSelectedImages();
+    if (!selected.length) return;
+    selected.forEach(img => {
       img.rating = rating;
       API.writeXmpSidecar(img.path, img.rating, img.color_label, img.flag_status, img.tags || [])
         .catch(err => Logger.error('Gallery', 'Failed to write XMP sidecar on setRating:', err));
     });
-    applyFilters();
+    updateBadges();
+    if (currentFilter === 'rated' || currentSort === 'rating') {
+      applyFilters();
+    } else {
+      patchVisibleSelectedCards(selected);
+      updateStatusBar();
+    }
   }
 
   function setColorLabel(color) {
-    getSelectedImages().forEach(img => {
+    const selected = getSelectedImages();
+    if (!selected.length) return;
+    selected.forEach(img => {
       img.color_label = img.color_label === color ? '' : color;
       API.writeXmpSidecar(img.path, img.rating, img.color_label, img.flag_status, img.tags || [])
         .catch(err => Logger.error('Gallery', 'Failed to write XMP sidecar on setColorLabel:', err));
     });
-    applyFilters();
+    patchVisibleSelectedCards(selected);
   }
 
   function setFlagStatus(status) {
-    getSelectedImages().forEach(img => {
+    const selected = getSelectedImages();
+    if (!selected.length) return;
+    selected.forEach(img => {
       img.flag_status = status;
       API.writeXmpSidecar(img.path, img.rating, img.color_label, img.flag_status, img.tags || [])
         .catch(err => Logger.error('Gallery', 'Failed to write XMP sidecar on setFlagStatus:', err));
     });
-    applyFilters();
+    if (currentFilter === 'picked' || currentFilter === 'rejected') {
+      applyFilters();
+    } else {
+      patchVisibleSelectedCards(selected);
+    }
   }
 
   function removeImages(paths) {
     const pathSet = new Set(paths);
     allImages = allImages.filter(i => !pathSet.has(i.path));
     paths.forEach(p => selectedPaths.delete(p));
+    lastSelectedIndex = -1;
+    selectionAnchorIndex = -1;
     applyFilters();
     updateBadges();
+    if (typeof Sidebar !== 'undefined') {
+      Sidebar.updateLibraryStats(allImages);
+    }
   }
 
   function setDuplicateGroups(groups) {
     duplicateGroups = groups;
+    for (let i = 0; i < allImages.length; i++) {
+      allImages[i].group_id = null;
+      allImages[i].is_best_in_group = false;
+    }
+    const byPath = new Map(allImages.map(i => [i.path, i]));
     groups.forEach(group => {
       group.images.forEach(path => {
-        const img = allImages.find(i => i.path === path);
+        const img = byPath.get(path);
         if (img) {
           img.group_id = group.group_id;
           img.is_best_in_group = path === group.best_path;
@@ -837,6 +957,12 @@ const Gallery = (() => {
     });
     applyFilters();
     updateBadges();
+  }
+
+  function renameSelectedPath(oldPath, newPath) {
+    if (selectedPaths.delete(oldPath)) {
+      selectedPaths.add(newPath);
+    }
   }
 
   // v3: folder filtering
@@ -900,7 +1026,7 @@ const Gallery = (() => {
     // v3 additions
     filterByFolder, filterByTag, clearTagFilter, getAllTags,
     addTagToSelected, removeTagFromSelected, addImageBatch,
-    setSemanticSearchResults, clearSemanticSearch,
+    setSemanticSearchResults, clearSemanticSearch, renameSelectedPath,
   };
 })();
 
@@ -915,7 +1041,9 @@ const ContextMenu = (() => {
       if (!e.target.closest('.thumb-card')) hide();
     });
 
-    menu().querySelectorAll('button[data-action]').forEach(btn => {
+    const m = menu();
+    if (!m) return;
+    m.querySelectorAll('button[data-action]').forEach(btn => {
       btn.addEventListener('click', () => {
         handleAction(btn.dataset.action);
         hide();
@@ -926,13 +1054,15 @@ const ContextMenu = (() => {
   function show(x, y, image) {
     _currentImage = image;
     const m = menu();
+    if (!m) return;
     m.style.left = `${Math.min(x, window.innerWidth - 220)}px`;
     m.style.top = `${Math.min(y, window.innerHeight - 400)}px`;
     m.classList.remove('hidden');
   }
 
   function hide() {
-    menu().classList.add('hidden');
+    const m = menu();
+    if (m) m.classList.add('hidden');
   }
 
   async function handleAction(action) {
@@ -947,38 +1077,70 @@ const ContextMenu = (() => {
         Viewer.open(selected[0]);
         break;
       case 'copy': {
-        const dest = await API.openFolderDialog();
-        if (dest) {
-          const count = await API.copyFiles(selected.map(i => i.path), dest);
-          Utils.toast(`Скопировано файлов: ${count}`, 'success');
+        try {
+          const dest = await API.openFolderDialog();
+          if (dest) {
+            const count = await API.copyFiles(selected.map(i => i.path), dest);
+            Utils.toast(`Скопировано файлов: ${count}`, 'success');
+          }
+        } catch (err) {
+          Utils.toast(`Ошибка копирования: ${err}`, 'error');
         }
         break;
       }
       case 'move': {
-        const dest = await API.openFolderDialog();
-        if (dest) {
-          const moved = await API.moveFiles(selected.map(i => i.path), dest);
-          Gallery.removeImages(moved);
-          Utils.toast(`Перемещено файлов: ${moved.length}`, 'success');
+        try {
+          const dest = await API.openFolderDialog();
+          if (dest) {
+            const moved = await API.moveFiles(selected.map(i => i.path), dest);
+            if (Array.isArray(moved) && moved.length > 0) {
+              Gallery.removeImages(moved);
+              if (typeof Sidebar !== 'undefined') {
+                Sidebar.clearPreview();
+                if (typeof App !== 'undefined' && App.currentFolder) {
+                  Sidebar.loadFolderTree(App.currentFolder);
+                }
+              }
+              Utils.toast(`Перемещено файлов: ${moved.length}`, 'success');
+            } else {
+              Utils.toast('Не удалось переместить файлы', 'warning');
+            }
+          }
+        } catch (err) {
+          Utils.toast(`Ошибка перемещения: ${err}`, 'error');
         }
         break;
       }
       case 'rename': {
         if (selected.length === 1) {
           const img = selected[0];
-          const oldName = img.filename;
-          const ext = oldName.split('.').pop();
-          const stem = oldName.substring(0, oldName.lastIndexOf('.'));
-          const newName = prompt('Новое имя файла:', stem);
+          const oldName = img.filename || '';
+          const lastDot = oldName.lastIndexOf('.');
+          const hasExt = lastDot > 0;
+          const ext = hasExt ? oldName.slice(lastDot + 1) : '';
+          const stem = hasExt ? oldName.slice(0, lastDot) : oldName;
+          const rawNewName = prompt('Новое имя файла:', stem);
+          const newName = rawNewName !== null ? rawNewName.trim() : null;
           if (newName && newName !== stem) {
+            if (/[\\/:*?"<>|]/.test(newName) || newName === '.' || newName === '..' || newName.includes('..')) {
+              Utils.toast('Недопустимые символы в имени файла', 'warning');
+              return;
+            }
             const sep = img.path.includes('/') ? '/' : '\\';
-            const dir = img.path.substring(0, img.path.lastIndexOf(sep));
-            const newPath = `${dir}${sep}${newName}.${ext}`;
+            const lastSep = Math.max(img.path.lastIndexOf('/'), img.path.lastIndexOf('\\'));
+            const dir = lastSep >= 0 ? img.path.substring(0, lastSep) : '';
+            const finalFilename = hasExt ? `${newName}.${ext}` : newName;
+            const newPath = dir ? `${dir}${sep}${finalFilename}` : finalFilename;
+            const oldPath = img.path;
             try {
-              await API.batchRename([[img.path, newPath]]);
+              await API.batchRename([[oldPath, newPath]]);
               img.path = newPath;
-              img.filename = `${newName}.${ext}`;
+              img.filename = finalFilename;
+              Gallery.renameSelectedPath(oldPath, newPath);
               Gallery.applyFilters();
+              if (typeof Sidebar !== 'undefined') {
+                Sidebar.showPreview(img);
+              }
               Utils.toast('Файл переименован', 'success');
             } catch (err) {
               Utils.toast(`Ошибка переименования: ${err}`, 'error');
@@ -998,14 +1160,25 @@ const ContextMenu = (() => {
         break;
       }
       case 'delete': {
-        const ok = await API.askConfirm(`Удалить ${selected.length} файл(ов) в корзину WiPhoto?`);
-        if (ok) {
-          const deleted = await API.deleteFiles(selected.map(i => i.path));
-          Gallery.removeImages(deleted);
-          if (typeof Sidebar !== 'undefined' && typeof App !== 'undefined' && App.currentFolder) {
-            Sidebar.loadFolderTree(App.currentFolder);
+        try {
+          const ok = await API.askConfirm(`Удалить ${selected.length} файл(ов) в корзину WiPhoto?`);
+          if (ok) {
+            const deleted = await API.deleteFiles(selected.map(i => i.path));
+            if (Array.isArray(deleted) && deleted.length > 0) {
+              Gallery.removeImages(deleted);
+              if (typeof Sidebar !== 'undefined') {
+                Sidebar.clearPreview();
+                if (typeof App !== 'undefined' && App.currentFolder) {
+                  Sidebar.loadFolderTree(App.currentFolder);
+                }
+              }
+              Utils.toast(`Удалено: ${deleted.length}`, 'success');
+            } else {
+              Utils.toast('Не удалось удалить файлы', 'warning');
+            }
           }
-          Utils.toast(`Удалено: ${deleted.length}`, 'success');
+        } catch (err) {
+          Utils.toast(`Ошибка удаления: ${err}`, 'error');
         }
         break;
       }

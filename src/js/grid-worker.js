@@ -19,7 +19,7 @@ self.onmessage = function(e) {
         self.postMessage({ type: 'sortResult', data: { items: result }, id });
         break;
       default:
-        console.error('Unknown worker message type:', type);
+        self.postMessage({ type: 'error', error: `Unknown worker message type: ${type}`, id });
     }
   } catch (error) {
     self.postMessage({ type: 'error', error: error.message, id });

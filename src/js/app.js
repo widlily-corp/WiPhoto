@@ -78,9 +78,16 @@ const App = (() => {
 
       try {
         const deleted = await API.deleteFiles(selected.map(i => i.path));
-        Gallery.removeImages(deleted);
-        Sidebar.clearPreview();
-        Utils.toast(`Удалено: ${deleted.length}`, 'success');
+        if (Array.isArray(deleted) && deleted.length > 0) {
+          Gallery.removeImages(deleted);
+          Sidebar.clearPreview();
+          if (state.currentFolder) {
+            Sidebar.loadFolderTree(state.currentFolder);
+          }
+          Utils.toast(`Удалено: ${deleted.length}`, 'success');
+        } else {
+          Utils.toast('Не удалось удалить выбранные файлы', 'warning');
+        }
       } catch (err) {
         Utils.toast(`Ошибка удаления: ${err}`, 'error');
       }
@@ -116,9 +123,16 @@ const App = (() => {
         if (!dest) return;
         
         const moved = await API.moveFiles(selected.map(i => i.path), dest);
-        Gallery.removeImages(moved);
-        Sidebar.clearPreview();
-        Utils.toast(`Перемещено файлов: ${moved.length}`, 'success');
+        if (Array.isArray(moved) && moved.length > 0) {
+          Gallery.removeImages(moved);
+          Sidebar.clearPreview();
+          if (state.currentFolder) {
+            Sidebar.loadFolderTree(state.currentFolder);
+          }
+          Utils.toast(`Перемещено файлов: ${moved.length}`, 'success');
+        } else {
+          Utils.toast('Не удалось переместить выбранные файлы', 'warning');
+        }
       } catch (err) {
         Utils.toast(`Ошибка перемещения: ${err}`, 'error');
       }
@@ -136,14 +150,13 @@ const App = (() => {
 
       try {
         // Flag best as picked and duplicates in groups as rejected
-        // Gather groups present in selection
         const groups = new Set(selected.map(i => i.group_id).filter(Boolean));
         let pickedCount = 0;
         let rejectedCount = 0;
+        const targets = [];
 
         Gallery.getAllImages().forEach(img => {
           if (!img.group_id || !groups.has(img.group_id)) return;
-          
           if (img.is_best_in_group) {
             img.flag_status = 'picked';
             pickedCount++;
@@ -151,8 +164,16 @@ const App = (() => {
             img.flag_status = 'rejected';
             rejectedCount++;
           }
-          API.writeXmpSidecar(img.path, img.rating, img.color_label, img.flag_status, img.tags || []);
+          targets.push(img);
         });
+
+        const XMP_BATCH_SIZE = 8;
+        for (let i = 0; i < targets.length; i += XMP_BATCH_SIZE) {
+          const chunk = targets.slice(i, i + XMP_BATCH_SIZE);
+          await Promise.all(
+            chunk.map(img => API.writeXmpSidecar(img.path, img.rating, img.color_label, img.flag_status, img.tags || []))
+          );
+        }
 
         Gallery.applyFilters();
         Utils.toast(`Отмечено лучших: ${pickedCount}, отклонено дубликатов: ${rejectedCount}`, 'success');

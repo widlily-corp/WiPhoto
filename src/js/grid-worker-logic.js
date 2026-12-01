@@ -25,16 +25,22 @@ function calcVisible({ scrollTop, viewportHeight, rowHeight, totalRows, bufferRo
 function sortItems({ items, sortBy, sortDir }) {
   // sortBy can be 'name', 'date', 'size', 'rating'
   // sortDir can be 1 (asc) or -1 (desc)
+  const dir = sortDir === -1 ? -1 : 1;
   const sorted = [...items].sort((a, b) => {
-    let valA = a[sortBy];
-    let valB = b[sortBy];
-    
+    const valA = a?.[sortBy];
+    const valB = b?.[sortBy];
+    const aMissing = valA === null || valA === undefined;
+    const bMissing = valB === null || valB === undefined;
+    if (aMissing && bMissing) return 0;
+    if (aMissing) return 1;
+    if (bMissing) return -1;
+
     if (typeof valA === 'string' && typeof valB === 'string') {
-      return valA.localeCompare(valB) * sortDir;
+      return valA.localeCompare(valB) * dir;
     }
-    
-    if (valA < valB) return -1 * sortDir;
-    if (valA > valB) return 1 * sortDir;
+
+    if (valA < valB) return -1 * dir;
+    if (valA > valB) return 1 * dir;
     return 0;
   });
   return sorted;

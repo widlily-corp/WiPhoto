@@ -2,6 +2,8 @@
 
 const Sidebar = (() => {
   let computeTimer = null;
+  let previewRequestId = 0;
+  let treeRequestId = 0;
 
   function init() {
     // Toggle buttons
@@ -19,39 +21,68 @@ const Sidebar = (() => {
 
   async function showPreview(imageInfo) {
     const area = document.getElementById('preview-area');
-    if (!area) return;
+    if (!area || !imageInfo) return;
 
-    try {
-      area.innerHTML = '';
-      const fullPath = await API.loadFullImage(imageInfo.path, 600);
-      const img = Utils.el('img', { src: Utils.assetUrl(fullPath), alt: imageInfo.filename });
-      
-      // Compute histogram and palette instantly on the frontend when the image loads
-      img.onload = () => {
-        computeAndDrawHistogramAndPalette(img);
-      };
-      
-      area.appendChild(img);
-    } catch (err) {
-      Logger.error('Sidebar', `Failed to show preview for ${imageInfo.path}`, err);
-      area.innerHTML = '<span class="preview-placeholder">Ошибка загрузки</span>';
-    }
+    const reqId = ++previewRequestId;
+    clearTimeout(computeTimer);
 
-    // Load metadata and AI info
-    loadMetadata(imageInfo.path);
+    // Load metadata and AI info immediately with request guard
+    loadMetadata(imageInfo.path, reqId);
     showAiInfo(imageInfo);
-
     if (typeof Tags !== 'undefined') {
       Tags.updateSelectedImage(imageInfo);
     }
+
+    try {
+      const fullPath = await API.loadFullImage(imageInfo.path, 600);
+      if (reqId !== previewRequestId) return;
+
+      const img = Utils.el('img', { src: Utils.assetUrl(fullPath), alt: imageInfo.filename });
+      let fallbackStep = 0;
+
+      img.onerror = () => {
+        if (reqId !== previewRequestId) return;
+        if (fallbackStep === 0 && imageInfo.thumbnail) {
+          fallbackStep = 1;
+          const thumbUrl = Utils.assetUrl(imageInfo.thumbnail);
+          if (img.src !== thumbUrl) {
+            img.src = thumbUrl;
+            return;
+          }
+        }
+        if (fallbackStep <= 1 && !imageInfo.is_raw && !imageInfo.is_video && imageInfo.path) {
+          fallbackStep = 2;
+          const directUrl = Utils.assetUrl(imageInfo.path);
+          if (img.src !== directUrl) {
+            img.src = directUrl;
+            return;
+          }
+        }
+        area.innerHTML = '<span class="preview-placeholder">Ошибка загрузки</span>';
+      };
+
+      // Compute histogram and palette instantly on the frontend when the image loads
+      img.onload = () => {
+        if (reqId !== previewRequestId) return;
+        computeAndDrawHistogramAndPalette(img);
+      };
+
+      area.innerHTML = '';
+      area.appendChild(img);
+    } catch (err) {
+      if (reqId !== previewRequestId) return;
+      Logger.error('Sidebar', `Failed to show preview for ${imageInfo.path}`, err);
+      area.innerHTML = '<span class="preview-placeholder">Ошибка загрузки</span>';
+    }
   }
 
-  async function loadMetadata(path) {
+  async function loadMetadata(path, reqId = previewRequestId) {
     const table = document.getElementById('metadata-table');
     if (!table) return;
 
     try {
       const entries = await API.readExif(path);
+      if (reqId !== previewRequestId) return;
       table.innerHTML = '';
       entries.forEach(entry => {
         const row = Utils.el('div', { className: 'meta-row' }, [
@@ -61,6 +92,7 @@ const Sidebar = (() => {
         table.appendChild(row);
       });
     } catch (err) {
+      if (reqId !== previewRequestId) return;
       Logger.warn('Sidebar', `Failed to load metadata for ${path}`, err);
       table.innerHTML = '<div class="meta-row"><span class="meta-key">Ошибка чтения EXIF</span></div>';
     }
@@ -245,6 +277,8 @@ const Sidebar = (() => {
   }
 
   function clearPreview() {
+    ++previewRequestId;
+    clearTimeout(computeTimer);
     const area = document.getElementById('preview-area');
     if (area) area.innerHTML = '<span class="preview-placeholder">Выберите файл</span>';
     const meta = document.getElementById('metadata-table');
@@ -267,11 +301,14 @@ const Sidebar = (() => {
     const container = document.getElementById('folder-tree');
     if (!container) return;
 
+    const reqId = ++treeRequestId;
     try {
       const tree = await API.getFolderTree(rootPath);
+      if (reqId !== treeRequestId) return;
       container.innerHTML = '';
       renderFolderNodes(container, tree);
     } catch (err) {
+      if (reqId !== treeRequestId) return;
       Logger.error('Sidebar', `Failed to load folder tree for ${rootPath}`, err);
       container.innerHTML = '<div style="color:var(--text-muted);font-size:11px;padding:4px 8px">Не удалось загрузить дерево</div>';
     }
@@ -315,12 +352,9 @@ const Sidebar = (() => {
           const sourcePaths = JSON.parse(rawData);
           if (!Array.isArray(sourcePaths) || sourcePaths.length === 0) return;
 
-          // Check if dropping onto the same folder
-          const isSameFolder = sourcePaths.every(p => {
-            const sep = p.includes('/') ? '/' : '\\';
-            const dir = p.substring(0, p.lastIndexOf(sep));
-            return dir.toLowerCase() === node.path.toLowerCase();
-          });
+          // Check if dropping onto the same folder (normalized for Windows paths & trailing slashes)
+          const targetNorm = Utils.normalizePath(node.path).toLowerCase();
+          const isSameFolder = sourcePaths.every(p => Utils.getDirname(p).toLowerCase() === targetNorm);
 
           if (isSameFolder) {
             Utils.toast('Файлы уже находятся в этой папке', 'warning');
@@ -334,16 +368,17 @@ const Sidebar = (() => {
 
           if (doMove) {
             Utils.toast('Перемещение файлов...', 'info');
-            const count = await API.moveFiles(sourcePaths, node.path);
-            if (count > 0) {
+            const moved = await API.moveFiles(sourcePaths, node.path);
+            if (Array.isArray(moved) && moved.length > 0) {
               if (typeof Gallery !== 'undefined') {
-                Gallery.removeImages(sourcePaths);
+                Gallery.removeImages(moved);
               }
-              // Reload tree
               if (typeof App !== 'undefined' && App.currentFolder) {
                 loadFolderTree(App.currentFolder);
               }
-              Utils.toast(`Успешно перемещено файлов: ${count}`, 'success');
+              Utils.toast(`Успешно перемещено файлов: ${moved.length}`, 'success');
+            } else {
+              Utils.toast('Не удалось переместить файлы', 'warning');
             }
           } else {
             const doCopy = await API.askConfirm(

@@ -99,6 +99,31 @@ const Utils = {
     return elem;
   },
 
+  /** Normalize filesystem path separators and trailing slashes */
+  normalizePath(p) {
+    if (!p) return '';
+    return String(p).replace(/\\/g, '/').replace(/\/+$/, '');
+  },
+
+  /** Get parent directory from path */
+  getDirname(p) {
+    const norm = Utils.normalizePath(p);
+    const idx = norm.lastIndexOf('/');
+    return idx >= 0 ? norm.slice(0, idx) : '';
+  },
+
+  /** Compare normalized paths (case-insensitive for Windows paths) */
+  isSameOrSubpath(childDir, parentDir) {
+    const normChild = Utils.normalizePath(childDir);
+    const normParent = Utils.normalizePath(parentDir);
+    const isWin = /^[a-z]:/i.test(normChild) || /^[a-z]:/i.test(normParent)
+      || String(childDir).includes('\\') || String(parentDir).includes('\\');
+    const a = isWin ? normChild.toLowerCase() : normChild;
+    const b = isWin ? normParent.toLowerCase() : normParent;
+    if (!b) return a === '' || a.startsWith('/');
+    return a === b || a.startsWith(`${b}/`);
+  },
+
   /** Show toast notification */
   toast(message, type = 'info', duration = 4000, action = null) {
     let container = document.querySelector('.toast-container');
@@ -106,6 +131,14 @@ const Utils = {
       container = Utils.el('div', { className: 'toast-container' });
       document.body.appendChild(container);
     }
+
+    let autoTimer = null;
+    let removeTimer = null;
+    const dismiss = () => {
+      clearTimeout(autoTimer);
+      clearTimeout(removeTimer);
+      toast.remove();
+    };
 
     const children = [
       Utils.el('div', { className: 'toast-indicator' }),
@@ -118,12 +151,12 @@ const Utils = {
         textContent: action.label,
         onClick: () => {
           action.callback();
-          toast.remove();
+          dismiss();
         }
       }));
     }
 
-    children.push(Utils.el('button', { className: 'toast-close', textContent: '✕', onClick: () => toast.remove() }));
+    children.push(Utils.el('button', { className: 'toast-close', textContent: '✕', onClick: dismiss }));
 
     const progress = Utils.el('div', { className: 'toast-progress' });
     progress.style.animationDuration = `${duration}ms`;
@@ -132,16 +165,19 @@ const Utils = {
     const toast = Utils.el('div', { className: `toast ${type}` }, children);
     container.appendChild(toast);
 
-    setTimeout(() => {
+    autoTimer = setTimeout(() => {
       if (toast.parentNode) {
         toast.classList.add('toast-out');
-        setTimeout(() => toast.remove(), 200);
+        removeTimer = setTimeout(() => toast.remove(), 200);
       }
     }, duration);
   },
 
   /** Clone selected images paths */
   getSelectedPaths() {
+    if (typeof Gallery !== 'undefined' && typeof Gallery.getSelectedImages === 'function') {
+      return Gallery.getSelectedImages().map(img => img.path);
+    }
     const selected = document.querySelectorAll('.thumb-card.selected');
     return Array.from(selected).map(el => el.dataset.path);
   },

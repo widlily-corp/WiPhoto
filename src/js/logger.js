@@ -9,7 +9,7 @@ const Logger = (() => {
     ERROR: 4,
   };
 
-  let currentLevel = Levels.DEBUG;
+  let currentLevel = Levels.INFO;
 
   // Check if we are in debug mode
   try {
@@ -21,6 +21,7 @@ const Logger = (() => {
   }
 
   function setLevel(levelName) {
+    if (typeof levelName !== 'string') return;
     const lvl = Levels[levelName.toUpperCase()];
     if (lvl !== undefined) {
       currentLevel = lvl;
@@ -38,7 +39,11 @@ const Logger = (() => {
       if (err instanceof Error) {
         errStr = `\nStack: ${err.stack}`;
       } else {
-        errStr = `\nDetails: ${JSON.stringify(err)}`;
+        try {
+          errStr = `\nDetails: ${JSON.stringify(err)}`;
+        } catch (_e) {
+          errStr = `\nDetails: ${String(err)}`;
+        }
       }
     }
     return `[${timestamp}] [${getLevelName(level)}] [${module}] ${message}${errStr}`;
@@ -51,7 +56,7 @@ const Logger = (() => {
 
     // Call native log if available
     if (window.API && typeof window.API.logJs === 'function') {
-      window.API.logJs(formatted);
+      Promise.resolve(window.API.logJs(formatted)).catch(() => {});
     } else {
       if (level >= Levels.ERROR) {
         console.error(formatted);

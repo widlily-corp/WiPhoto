@@ -15,6 +15,7 @@ const VirtualGrid = (() => {
   let bufferRows = 3;
 
   // DOM recycling pool and active card map
+  const MAX_POOL_SIZE = 150;
   let cardPool = []; // Pool of detached .thumb-card DOM elements for reuse
   let activeCardMap = new Map(); // Map<index, HTMLElement> for currently rendered cards
 
@@ -32,41 +33,106 @@ const VirtualGrid = (() => {
   let worker = null;
   let workerResolvers = new Map();
   let workerMsgId = 0;
-  
-  if (typeof window !== 'undefined' && window.Worker) {
-    worker = new Worker('js/grid-worker.js');
-    worker.onmessage = (e) => {
-      const { id, data } = e.data;
-      if (workerResolvers.has(id)) {
-        workerResolvers.get(id)(data);
-        workerResolvers.delete(id);
-      }
-    };
+  let sortToken = 0;
+
+  function rejectPendingWorker(reason) {
+    for (const pending of workerResolvers.values()) {
+      pending.reject(reason);
+    }
+    workerResolvers.clear();
   }
-  
+
+  function ensureWorker() {
+    if (worker) return worker;
+    if (typeof window === 'undefined' || typeof Worker === 'undefined') return null;
+    try {
+      worker = new Worker('js/grid-worker.js');
+      worker.onmessage = (e) => {
+        const { id, type, data, error } = e.data || {};
+        if (!workerResolvers.has(id)) return;
+        const pending = workerResolvers.get(id);
+        workerResolvers.delete(id);
+        if (type === 'error') {
+          pending.reject(new Error(error || 'Worker error'));
+        } else {
+          pending.resolve(data);
+        }
+      };
+      worker.onerror = (err) => {
+        rejectPendingWorker(err instanceof Error ? err : new Error(err?.message || 'Worker failed'));
+        try {
+          worker.terminate();
+        } catch (_e) {
+          // ignore
+        }
+        worker = null;
+      };
+      return worker;
+    } catch (_e) {
+      worker = null;
+      return null;
+    }
+  }
+
   function postToWorker(type, data) {
-    return new Promise(resolve => {
-      if (!worker) { resolve(null); return; }
+    return new Promise((resolve, reject) => {
+      const w = ensureWorker();
+      if (!w) {
+        reject(new Error('Worker unavailable'));
+        return;
+      }
       const id = ++workerMsgId;
-      workerResolvers.set(id, resolve);
-      worker.postMessage({ type, data, id });
+      workerResolvers.set(id, { resolve, reject });
+      w.postMessage({ type, data, id });
     });
   }
 
-  let lazyObserver = null;
-
   // Callbacks
-  let _onCardClick = null;
-  let _onCardDoubleClick = null;
-  let _onCardContextMenu = null;
   let cardRenderer = null;
 
+  function clearRecycledCard(card) {
+    if (!card || typeof card.querySelector !== 'function') return;
+    const img = card.querySelector('img');
+    if (img) {
+      img.onload = null;
+      img.onerror = null;
+      if (typeof img.removeAttribute === 'function') {
+        img.removeAttribute('src');
+      } else {
+        img.src = '';
+      }
+    }
+  }
+
+  function pushToPool(card) {
+    clearRecycledCard(card);
+    if (cardPool.length < MAX_POOL_SIZE) {
+      cardPool.push(card);
+    }
+  }
+
+  function resetRenderedCards() {
+    for (const card of activeCardMap.values()) {
+      if (card.parentNode) {
+        card.parentNode.removeChild(card);
+      }
+      pushToPool(card);
+    }
+    activeCardMap.clear();
+    visibleStartRow = -1;
+    visibleEndRow = -1;
+  }
+
   function init(config) {
+    if (scrollContainer && typeof scrollContainer.removeEventListener === 'function') {
+      scrollContainer.removeEventListener('scroll', onScroll);
+    }
+    if (resizeObserver) {
+      resizeObserver.disconnect();
+    }
+
     container = config.container;
     scrollContainer = config.scrollContainer;
-    _onCardClick = config.onCardClick;
-    _onCardDoubleClick = config.onCardDoubleClick;
-    _onCardContextMenu = config.onCardContextMenu;
     cardRenderer = config.cardRenderer;
 
     // Create layout structure
@@ -75,26 +141,6 @@ const VirtualGrid = (() => {
     contentArea.style.top = '0';
     contentArea.style.left = '0';
     contentArea.style.right = '0';
-
-    // Initialize IntersectionObserver for lazy loading
-    if (window.IntersectionObserver) {
-      lazyObserver = new IntersectionObserver((entries) => {
-        entries.forEach(entry => {
-          if (entry.isIntersecting) {
-            const img = entry.target;
-            if (img.dataset.src) {
-              img.src = Utils.assetUrl(img.dataset.src);
-              img.removeAttribute('data-src');
-              img.classList.remove('loading');
-            }
-            lazyObserver.unobserve(img);
-          }
-        });
-      }, {
-        root: scrollContainer,
-        rootMargin: '200px 0px',
-      });
-    }
 
     // Listen to scroll events with rAF frame lock & passive listener
     scrollContainer.addEventListener('scroll', onScroll, { passive: true });
@@ -116,18 +162,9 @@ const VirtualGrid = (() => {
     items = newItems;
     thumbSize = newThumbSize || thumbSize;
     isActive = true;
+    ++sortToken;
 
-    // Recycle all active cards into cardPool
-    for (const card of activeCardMap.values()) {
-      if (card.parentNode) {
-        card.parentNode.removeChild(card);
-      }
-      cardPool.push(card);
-    }
-    activeCardMap.clear();
-
-    visibleStartRow = -1;
-    visibleEndRow = -1;
+    resetRenderedCards();
 
     // Reset layout containers
     container.innerHTML = '';
@@ -141,6 +178,7 @@ const VirtualGrid = (() => {
   function updateThumbSize(newSize) {
     thumbSize = newSize;
     if (isActive) {
+      resetRenderedCards();
       recalculate();
       renderVisible();
     }
@@ -148,13 +186,29 @@ const VirtualGrid = (() => {
 
   function recalculate() {
     if (!scrollContainer) return;
+    const prevColumns = columns;
+    const prevRowHeight = rowHeight;
+
     cachedContainerWidth = Math.max(0, scrollContainer.clientWidth - 16);
     cachedViewportHeight = scrollContainer.clientHeight || 0;
 
     columns = Math.max(1, Math.floor((cachedContainerWidth + gap) / (thumbSize + gap)));
-    rowHeight = thumbSize + gap;
+    const innerWidth = Math.max(0, cachedContainerWidth - 8);
+    const cellSize = cachedContainerWidth > 0
+      ? Math.max(1, (innerWidth - gap * (columns - 1)) / columns)
+      : thumbSize;
+    rowHeight = cellSize + gap;
     totalRows = Math.ceil(items.length / columns);
-    
+
+    if (prevColumns !== columns || prevRowHeight !== rowHeight) {
+      resetRenderedCards();
+    }
+
+    const maxScroll = Math.max(0, totalRows * rowHeight - cachedViewportHeight);
+    if (scrollContainer.scrollTop > maxScroll) {
+      scrollContainer.scrollTop = maxScroll;
+    }
+
     Logger.debug('VirtualGrid', `recalculate: clientWidth=${scrollContainer.clientWidth}, containerWidth=${cachedContainerWidth}, columns=${columns}, totalRows=${totalRows}`);
 
     // Set grid layout on content area
@@ -180,16 +234,10 @@ const VirtualGrid = (() => {
   }
 
   function renderVisible() {
-    if (!isActive) return;
+    if (!isActive || rowHeight <= 0 || columns <= 0) return;
 
     if (items.length === 0) {
-      for (const card of activeCardMap.values()) {
-        if (card.parentNode) card.parentNode.removeChild(card);
-        cardPool.push(card);
-      }
-      activeCardMap.clear();
-      visibleStartRow = -1;
-      visibleEndRow = -1;
+      resetRenderedCards();
       updateSpacers();
       return;
     }
@@ -202,7 +250,7 @@ const VirtualGrid = (() => {
       totalRows - 1,
       Math.ceil((scrollTop + viewportHeight) / rowHeight) + bufferRows
     );
-    
+
     // Early exit if nothing changed
     if (newStartRow === visibleStartRow && newEndRow === visibleEndRow) {
       return;
@@ -221,7 +269,7 @@ const VirtualGrid = (() => {
           card.parentNode.removeChild(card);
         }
         activeCardMap.delete(idx);
-        cardPool.push(card);
+        pushToPool(card);
       }
     }
 
@@ -243,13 +291,6 @@ const VirtualGrid = (() => {
       if (!card) continue;
 
       activeCardMap.set(i, card);
-
-      const img = card.tagName === 'IMG' ? card : (card.querySelector ? card.querySelector('img') : null);
-      if (img && lazyObserver) {
-        if (img.dataset && img.dataset.src) {
-          lazyObserver.observe(img);
-        }
-      }
 
       if (fragment) {
         fragment.appendChild(card);
@@ -278,14 +319,22 @@ const VirtualGrid = (() => {
     contentArea.style.transform = `translateY(${topHeight}px)`;
   }
 
-  
   async function sort(sortBy, sortDir) {
-    if (worker) {
+    const token = ++sortToken;
+    let sortedItems = null;
+    try {
       const res = await postToWorker('sort', { items, sortBy, sortDir });
-      items = res.items;
-    } else {
-      items = GridLogic.sortItems({ items, sortBy, sortDir });
+      if (token !== sortToken) return;
+      sortedItems = res?.items;
+    } catch (_err) {
+      if (token !== sortToken) return;
     }
+    if (!Array.isArray(sortedItems) && typeof GridLogic !== 'undefined') {
+      sortedItems = GridLogic.sortItems({ items, sortBy, sortDir });
+    }
+    if (!Array.isArray(sortedItems) || token !== sortToken) return;
+    items = sortedItems;
+    resetRenderedCards();
     recalculate();
     renderVisible();
   }
@@ -331,16 +380,28 @@ const VirtualGrid = (() => {
 
   function destroy() {
     isActive = false;
+    ++sortToken;
+    if (scrollContainer && typeof scrollContainer.removeEventListener === 'function') {
+      scrollContainer.removeEventListener('scroll', onScroll);
+    }
     for (const card of activeCardMap.values()) {
       if (card.parentNode) card.parentNode.removeChild(card);
+      clearRecycledCard(card);
     }
     activeCardMap.clear();
     cardPool = [];
     if (resizeObserver) {
       resizeObserver.disconnect();
+      resizeObserver = null;
     }
-    if (lazyObserver) {
-      lazyObserver.disconnect();
+    rejectPendingWorker(new Error('VirtualGrid destroyed'));
+    if (worker) {
+      try {
+        worker.terminate();
+      } catch (_e) {
+        // ignore
+      }
+      worker = null;
     }
   }
 
