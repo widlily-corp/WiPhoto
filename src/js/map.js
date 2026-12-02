@@ -503,6 +503,16 @@ const WiPhotoMap = (() => {
     }
   }
 
+  function setButtonLabel(btn, text) {
+    if (!btn) return;
+    const span = typeof btn.querySelector === 'function' ? btn.querySelector('span') : null;
+    if (span) {
+      span.textContent = text;
+    } else {
+      btn.textContent = text;
+    }
+  }
+
   function applyThemeToDom() {
     const theme = THEMES[currentTheme] || THEMES.dark;
     const container = getEl('map-container');
@@ -519,7 +529,7 @@ const WiPhotoMap = (() => {
     const themeBtn = getEl('map-btn-theme');
     if (themeBtn) {
       themeBtn.dataset.theme = theme.id;
-      themeBtn.textContent = `Тема: ${theme.label}`;
+      setButtonLabel(themeBtn, `Тема: ${theme.label}`);
     }
   }
 
@@ -586,7 +596,19 @@ const WiPhotoMap = (() => {
     if (!mapInstance || typeof L === 'undefined' || typeof L.tileLayer !== 'function') return;
     const theme = THEMES[currentTheme] || THEMES.dark;
 
+    tileErrorCount = 0;
+    isOfflineTiles = false;
+    updateOfflineBadge();
+
+    if (typeof mapInstance.getZoom === 'function' && typeof mapInstance.setZoom === 'function' && mapInstance.getZoom() > theme.maxZoom) {
+      mapInstance.setZoom(theme.maxZoom);
+    }
+
     if (tileLayer && typeof tileLayer.setUrl === 'function') {
+      if (tileLayer.options) {
+        tileLayer.options.maxZoom = theme.maxZoom;
+        tileLayer.options.attribution = theme.attribution;
+      }
       tileLayer.setUrl(theme.url);
       applyThemeToDom();
       return;
@@ -595,10 +617,6 @@ const WiPhotoMap = (() => {
     if (tileLayer && typeof mapInstance.removeLayer === 'function') {
       mapInstance.removeLayer(tileLayer);
     }
-
-    tileErrorCount = 0;
-    isOfflineTiles = false;
-    updateOfflineBadge();
 
     tileLayer = L.tileLayer(theme.url, {
       maxZoom: theme.maxZoom,
@@ -665,7 +683,7 @@ const WiPhotoMap = (() => {
     if (tourBtn) {
       tourBtn.classList.toggle('active', isTourPlaying);
       tourBtn.dataset.tourPlaying = isTourPlaying ? 'true' : 'false';
-      tourBtn.textContent = isTourPlaying ? 'Пауза' : 'Тур';
+      setButtonLabel(tourBtn, isTourPlaying ? 'Пауза' : 'Тур');
     }
   }
 
@@ -903,6 +921,45 @@ const WiPhotoMap = (() => {
     }
   }
 
+  function resolvePhotoMediaUrls(photo) {
+    const thumbUrl = photo && photo.thumbnail ? safeAssetUrl(photo.thumbnail) : '';
+    const canZeroCopy = Boolean(photo && photo.path && !photo.is_raw && !photo.is_video);
+    const zeroCopyUrl = canZeroCopy ? safeAssetUrl(photo.path) : '';
+    return { thumbUrl, zeroCopyUrl };
+  }
+
+  function requestAsyncThumbnail(photo, onResolved) {
+    if (!photo || !photo.path || typeof API === 'undefined' || typeof API.getThumbnail !== 'function') return;
+    Promise.resolve(API.getThumbnail(photo.path))
+      .then((res) => {
+        if (!res) return;
+        const resolvedUrl = safeAssetUrl(res);
+        if (resolvedUrl) {
+          photo.thumbnail = res;
+          onResolved(resolvedUrl);
+        }
+      })
+      .catch(() => {});
+  }
+
+  function applyImgWithResilientThumb(imgEl, photo, thumbUrlArg, zeroCopyUrlArg) {
+    const urls = resolvePhotoMediaUrls(photo);
+    const thumbUrl = thumbUrlArg !== undefined ? thumbUrlArg : urls.thumbUrl;
+    const rawOrVideo = Boolean(photo && (photo.is_raw || photo.is_video));
+    const zeroCopyUrl = rawOrVideo ? '' : (zeroCopyUrlArg !== undefined ? zeroCopyUrlArg : urls.zeroCopyUrl);
+
+    imgEl.src = thumbUrl || zeroCopyUrl || '';
+    attachFallbackImgHandler(imgEl, thumbUrl, zeroCopyUrl);
+
+    if (!thumbUrl && !zeroCopyUrl && photo) {
+      requestAsyncThumbnail(photo, (resolvedUrl) => {
+        if (imgEl && !imgEl.getAttribute('src')) {
+          imgEl.src = resolvedUrl;
+        }
+      });
+    }
+  }
+
   function attachFallbackImgHandler(imgEl, thumbUrl, zeroCopyUrl) {
     if (!thumbUrl || !zeroCopyUrl || thumbUrl === zeroCopyUrl) return;
     let didFallback = false;
@@ -919,12 +976,11 @@ const WiPhotoMap = (() => {
     card.className = 'map-popup-card';
 
     const img = document.createElement('img');
-    img.src = thumbUrl || zeroCopyUrl || '';
     img.className = 'map-popup-thumb';
     img.alt = photo.filename || '';
     img.loading = 'lazy';
     img.decoding = 'async';
-    attachFallbackImgHandler(img, thumbUrl, zeroCopyUrl);
+    applyImgWithResilientThumb(img, photo, thumbUrl, zeroCopyUrl);
     img.addEventListener('click', () => {
       openPhotoView(photo.path);
     });
@@ -1084,8 +1140,6 @@ const WiPhotoMap = (() => {
       const leafProps = leaves[i] && leaves[i].properties;
       if (!leafProps) continue;
       const photo = photoByPath.get(leafProps.path) || leafProps;
-      const thumbUrl = photo.thumbnail ? safeAssetUrl(photo.thumbnail) : '';
-      const zeroCopyUrl = photo.path ? safeAssetUrl(photo.path) : thumbUrl;
 
       const card = document.createElement('button');
       card.type = 'button';
@@ -1094,11 +1148,10 @@ const WiPhotoMap = (() => {
 
       const img = document.createElement('img');
       img.className = 'map-drawer-thumb';
-      img.src = thumbUrl || zeroCopyUrl || '';
       img.alt = photo.filename || '';
       img.loading = 'lazy';
       img.decoding = 'async';
-      attachFallbackImgHandler(img, thumbUrl, zeroCopyUrl);
+      applyImgWithResilientThumb(img, photo);
       card.appendChild(img);
 
       const meta = document.createElement('div');
@@ -1202,8 +1255,7 @@ const WiPhotoMap = (() => {
     const ensurePopupBound = () => {
       if (photoMarker._wiphotoPopupBuilt) return;
       const fullPhoto = photoByPath.get(photoPath) || { path: photoPath, gps_location: [lat, lon] };
-      const thumbUrl = fullPhoto.thumbnail ? safeAssetUrl(fullPhoto.thumbnail) : '';
-      const zeroCopyUrl = fullPhoto.path ? safeAssetUrl(fullPhoto.path) : thumbUrl;
+      const { thumbUrl, zeroCopyUrl } = resolvePhotoMediaUrls(fullPhoto);
       const popupEl = createPopupElement(fullPhoto, thumbUrl, zeroCopyUrl, lat, lon);
       if (typeof photoMarker.bindPopup === 'function') {
         photoMarker.bindPopup(popupEl, { className: 'wiphoto-map-popup' });
@@ -1237,11 +1289,8 @@ const WiPhotoMap = (() => {
 
   function createPhotoMarker(photo, lat, lon) {
     const fullPhoto = photoByPath.get(photo.path) || photo;
-    const thumbUrl = fullPhoto.thumbnail ? safeAssetUrl(fullPhoto.thumbnail) : '';
-    const fallbackUrl = (!thumbUrl && !fullPhoto.is_raw && !fullPhoto.is_video && fullPhoto.path)
-      ? safeAssetUrl(fullPhoto.path)
-      : '';
-    const bgUrl = thumbUrl || fallbackUrl;
+    const { thumbUrl, zeroCopyUrl } = resolvePhotoMediaUrls(fullPhoto);
+    const bgUrl = thumbUrl || zeroCopyUrl;
 
     const markerDot = document.createElement('div');
     markerDot.className = 'wiphoto-photo-marker';
@@ -1267,8 +1316,8 @@ const WiPhotoMap = (() => {
     const photoIcon = L.divIcon({
       html: markerDot,
       className: 'wiphoto-photo-icon',
-      iconSize: [32, 32],
-      iconAnchor: [16, 16]
+      iconSize: [36, 36],
+      iconAnchor: [18, 18]
     });
 
     const photoMarker = L.marker([lat, lon], { icon: photoIcon });
@@ -1336,8 +1385,6 @@ const WiPhotoMap = (() => {
     const fragment = document.createDocumentFragment();
     for (let i = 0; i < items.length; i++) {
       const photo = items[i];
-      const thumbUrl = photo.thumbnail ? safeAssetUrl(photo.thumbnail) : '';
-      const zeroCopyUrl = photo.path ? safeAssetUrl(photo.path) : thumbUrl;
 
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -1350,11 +1397,10 @@ const WiPhotoMap = (() => {
 
       const img = document.createElement('img');
       img.className = 'map-filmstrip-thumb';
-      img.src = thumbUrl || zeroCopyUrl || '';
       img.alt = photo.filename || '';
       img.loading = 'lazy';
       img.decoding = 'async';
-      attachFallbackImgHandler(img, thumbUrl, zeroCopyUrl);
+      applyImgWithResilientThumb(img, photo);
       btn.appendChild(img);
 
       btn.addEventListener('mouseenter', () => {
