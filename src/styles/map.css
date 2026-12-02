@@ -85,7 +85,7 @@
   top: 10px;
   left: 52px;
   right: 12px;
-  z-index: 1015;
+  z-index: 1035;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -996,11 +996,11 @@
 .map-empty-state {
   position: absolute;
   inset: 0;
-  z-index: 1030;
+  z-index: 1005;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
+  padding: 92px 24px 24px;
   background: rgba(8, 9, 10, 0.72);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
