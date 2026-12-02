@@ -216,6 +216,113 @@
         <!-- Map View -->
         <div id="view-map" class="view">
           <div id="map-container" class="map-container"></div>
+
+          <!-- Floating Glassmorphic HUD -->
+          <div id="map-hud" class="map-hud" role="region" aria-label="Панель управления картой">
+            <div class="map-hud-row map-hud-stats">
+              <span class="map-stat-pill" title="Всего фотографий с геолокацией">
+                <span class="map-stat-dot map-stat-dot--accent" aria-hidden="true"></span>
+                <span id="map-stat-total" class="map-stat-value">0 гео-фото</span>
+              </span>
+              <span class="map-stat-pill" title="Фотографий в текущей области карты">
+                <span id="map-stat-visible" class="map-stat-value">Видно: 0</span>
+              </span>
+              <span class="map-stat-pill" title="Кластеры и маркеры на экране">
+                <span id="map-stat-clusters" class="map-stat-value">Кластеры: 0</span>
+              </span>
+              <span class="map-stat-pill map-stat-pill--dates" title="Диапазон дат съёмки">
+                <span id="map-stat-dates" class="map-stat-value">—</span>
+              </span>
+              <span id="map-stat-offline" class="map-stat-pill map-stat-pill--offline hidden" role="status">
+                <span class="map-offline-dot" aria-hidden="true"></span>
+                <span>Нет сети (тайлы недоступны)</span>
+              </span>
+            </div>
+
+            <div class="map-hud-row map-hud-controls">
+              <div id="map-filters" class="map-filters" role="group" aria-label="Быстрые фильтры карты">
+                <button type="button" class="map-filter-btn active" data-map-filter="all">Все</button>
+                <button type="button" class="map-filter-btn" data-map-filter="rated">4+★</button>
+                <button type="button" class="map-filter-btn" data-map-filter="picked">Отобранные</button>
+                <button type="button" class="map-filter-btn" data-map-filter="people">Люди/Животные</button>
+              </div>
+
+              <div class="map-hud-divider" aria-hidden="true"></div>
+
+              <div class="map-actions">
+                <button type="button" id="map-btn-fit" class="map-action-btn" title="Уместить все гео-фото в кадр">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>
+                  </svg>
+                  <span>Все фото</span>
+                </button>
+                <button type="button" id="map-btn-route" class="map-action-btn" title="Показать хронологический маршрут">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/>
+                  </svg>
+                  <span>Маршрут</span>
+                </button>
+                <button type="button" id="map-btn-tour" class="map-action-btn" title="Запустить или остановить фото-тур">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <polygon points="5 3 19 12 5 21 5 3"/>
+                  </svg>
+                  <span>Тур</span>
+                </button>
+                <button type="button" id="map-btn-theme" class="map-action-btn" title="Переключить стиль карты">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/>
+                    <line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/>
+                  </svg>
+                  <span>Тема карты</span>
+                </button>
+                <button type="button" id="map-btn-strip-toggle" class="map-action-btn" title="Свернуть/развернуть ленту">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="14" x2="21" y2="14"/>
+                  </svg>
+                  <span>Свернуть/развернуть ленту</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Co-located Cluster Drawer -->
+          <aside id="map-cluster-drawer" class="map-cluster-drawer hidden" aria-label="Фотографии в выбранном кластере">
+            <div class="map-cluster-drawer-header">
+              <h3 id="map-cluster-drawer-title" class="map-cluster-drawer-title">Снимки в точке</h3>
+              <button type="button" id="map-cluster-drawer-close" class="map-drawer-close-btn" title="Закрыть панель" aria-label="Закрыть панель кластера">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+                </svg>
+              </button>
+            </div>
+            <div id="map-cluster-drawer-grid" class="map-cluster-drawer-grid"></div>
+          </aside>
+
+          <!-- Collapsible Bottom Viewport Filmstrip -->
+          <section id="map-filmstrip" class="map-filmstrip" aria-label="Фотографии в видимой области карты">
+            <div id="map-filmstrip-header" class="map-filmstrip-header">
+              <div class="map-filmstrip-title-group">
+                <span class="map-filmstrip-title">В области карты</span>
+                <span id="map-filmstrip-count" class="map-filmstrip-count">0</span>
+              </div>
+            </div>
+            <div id="map-filmstrip-list" class="map-filmstrip-list"></div>
+          </section>
+
+          <!-- Empty State Overlay -->
+          <div id="map-empty-state" class="map-empty-state hidden">
+            <div class="map-empty-card">
+              <div class="map-empty-icon" aria-hidden="true">
+                <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/>
+                  <circle cx="12" cy="10" r="3"/>
+                </svg>
+              </div>
+              <h3 class="map-empty-title">Нет фотографий на карте</h3>
+              <p id="map-empty-subtitle" class="map-empty-subtitle">В текущей выборке нет снимков с GPS-координатами EXIF.</p>
+              <button type="button" id="map-empty-back-btn" class="btn btn-primary">Вернуться в галерею</button>
+            </div>
+          </div>
         </div>
 
         <!-- Timeline View -->
