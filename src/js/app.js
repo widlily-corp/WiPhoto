@@ -2,9 +2,6 @@
 
 const App = (() => {
   let _activeTab = 'gallery'; // gallery, map, timeline
-  let _mapInstance = null;
-  let _mapMarkers = [];
-  let _leafletLoaded = false;
 
   // Global state
   const state = {
@@ -225,6 +222,9 @@ const App = (() => {
 
     // Toggle active state in view mode buttons (if not editor)
     if (viewName !== 'editor') {
+      if (_activeTab === 'map' && viewName !== 'map' && typeof WiPhotoMap !== 'undefined' && typeof WiPhotoMap.stopTour === 'function') {
+        WiPhotoMap.stopTour();
+      }
       _activeTab = viewName;
       document.querySelectorAll('.view-modes button.toolbar-btn').forEach(btn => {
         btn.classList.toggle('active', btn.dataset.view === viewName);
