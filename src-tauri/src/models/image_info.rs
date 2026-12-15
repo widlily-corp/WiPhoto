@@ -20,7 +20,7 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
 ];
 
 /// Main image data structure, mirrors Python's ImageInfo dataclass
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImageInfo {
     pub path: String,
     pub filename: String,
@@ -47,6 +47,18 @@ pub struct ImageInfo {
     pub tags: Vec<String>,
     pub is_video: bool,
     pub is_raw: bool,
+    #[serde(default)]
+    pub lens_model: String,
+    #[serde(default)]
+    pub iso: u32,
+    #[serde(default)]
+    pub aperture: f64,
+    #[serde(default)]
+    pub shutter_speed: String,
+    #[serde(default)]
+    pub focal_length: f64,
+    #[serde(default)]
+    pub develop_settings: String,
 }
 
 impl ImageInfo {
@@ -88,6 +100,12 @@ impl ImageInfo {
             tags: vec![],
             is_video,
             is_raw,
+            lens_model: String::new(),
+            iso: 0,
+            aperture: 0.0,
+            shutter_speed: String::new(),
+            focal_length: 0.0,
+            develop_settings: String::new(),
         }
     }
 }
@@ -174,7 +192,7 @@ pub struct ScanProgress {
 }
 
 /// XMP sidecar data
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct XmpData {
     pub rating: u8,
     pub color_label: String,
@@ -182,6 +200,8 @@ pub struct XmpData {
     pub tags: Vec<String>,
     #[serde(default)]
     pub history: Vec<String>,
+    #[serde(default)]
+    pub develop_settings: String,
 }
 
 /// Alias for XMP sidecar metadata matching PROJECT.md contract

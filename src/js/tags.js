@@ -3,6 +3,7 @@
 const Tags = (() => {
   let isInitialized = false;
   let activeImage = null;
+  let activeImages = [];
   let activeAutocompleteIdx = -1;
   let autocompleteList = [];
 
@@ -65,8 +66,39 @@ const Tags = (() => {
     });
   }
 
+  function getDisplayedTags() {
+    if (activeImages.length <= 1) {
+      return activeImage ? (activeImage.tags || []) : [];
+    }
+    // Shared tags across all selected images
+    const firstTags = Array.isArray(activeImages[0]?.tags) ? activeImages[0].tags : [];
+    return firstTags.filter(t => activeImages.every(img => Array.isArray(img.tags) && img.tags.includes(t)));
+  }
+
   function updateSelectedImage(imageInfo) {
-    activeImage = imageInfo;
+    activeImage = imageInfo || null;
+    activeImages = imageInfo ? [imageInfo] : [];
+    const input = inputEl();
+    if (input) {
+      input.value = '';
+      if (activeImage) input.removeAttribute('disabled');
+      else input.setAttribute('disabled', 'true');
+    }
+    renderImageTags();
+    hideAutocomplete();
+  }
+
+  function updateSelectedImages(images) {
+    if (!Array.isArray(images) || images.length === 0) {
+      clear();
+      return;
+    }
+    if (images.length === 1) {
+      updateSelectedImage(images[0]);
+      return;
+    }
+    activeImages = images;
+    activeImage = images[0];
     const input = inputEl();
     if (input) {
       input.value = '';
@@ -78,6 +110,7 @@ const Tags = (() => {
 
   function clear() {
     activeImage = null;
+    activeImages = [];
     const list = listEl();
     if (list) list.innerHTML = '';
     const input = inputEl();
@@ -93,11 +126,14 @@ const Tags = (() => {
     if (!list) return;
     list.innerHTML = '';
 
-    if (!activeImage) return;
+    if (!activeImage && activeImages.length === 0) return;
 
-    const tags = activeImage.tags || [];
+    const tags = getDisplayedTags();
     if (tags.length === 0) {
-      list.innerHTML = '<span class="tags-placeholder">Нет тегов</span>';
+      const placeholder = activeImages.length > 1
+        ? 'Нет общих тегов'
+        : 'Нет тегов';
+      list.innerHTML = `<span class="tags-placeholder">${placeholder}</span>`;
       return;
     }
 
@@ -126,9 +162,9 @@ const Tags = (() => {
       return;
     }
 
-    // Get all unique global tags, excluding ones the active image already has
+    // Get all unique global tags, excluding ones all active images already have
     const allTags = Gallery.getAllTags();
-    const currentTags = activeImage ? (activeImage.tags || []) : [];
+    const currentTags = getDisplayedTags();
     
     autocompleteList = allTags.filter(tag => 
       tag.toLowerCase().includes(val) && !currentTags.includes(tag)
@@ -180,16 +216,11 @@ const Tags = (() => {
   }
 
   function addTag(tag) {
-    if (!activeImage) return;
+    if (!activeImage && activeImages.length === 0) return;
     const cleanTag = tag.trim();
     if (!cleanTag) return;
 
     Gallery.addTagToSelected(cleanTag);
-    // Add locally to the active image object to update UI immediately
-    if (!activeImage.tags) activeImage.tags = [];
-    if (!activeImage.tags.includes(cleanTag)) {
-      activeImage.tags.push(cleanTag);
-    }
 
     const input = inputEl();
     if (input) input.value = '';
@@ -199,12 +230,9 @@ const Tags = (() => {
   }
 
   function removeTag(tag) {
-    if (!activeImage) return;
+    if (!activeImage && activeImages.length === 0) return;
 
     Gallery.removeTagFromSelected(tag);
-    if (activeImage.tags) {
-      activeImage.tags = activeImage.tags.filter(t => t !== tag);
-    }
 
     if (currentActiveFilterTag && currentActiveFilterTag === tag) {
       const remainingAllTags = Gallery.getAllTags();
@@ -258,7 +286,14 @@ const Tags = (() => {
     });
   }
 
-  return { init, updateSelectedImage, clear, renderGlobalTags };
+  return {
+    init,
+    updateSelectedImage,
+    updateSelectedImages,
+    clear,
+    renderGlobalTags,
+    clearFilterState: () => { currentActiveFilterTag = ''; renderGlobalTags(); }
+  };
 })();
 
 window.Tags = Tags;

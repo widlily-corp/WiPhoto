@@ -175,6 +175,39 @@ const VirtualGrid = (() => {
     renderVisible();
   }
 
+  function updateItems(newItems, newThumbSize) {
+    if (!isActive || !contentArea || contentArea.parentNode !== container || newItems.length === 0) {
+      setItems(newItems, newThumbSize);
+      return;
+    }
+
+    items = newItems;
+    if (newThumbSize) thumbSize = newThumbSize;
+    ++sortToken;
+
+    recalculate();
+
+    // Reconcile active cards in-place so existing visible cards do not flicker or reload
+    for (const [idx, card] of Array.from(activeCardMap.entries())) {
+      if (idx >= items.length) {
+        if (card.parentNode) card.parentNode.removeChild(card);
+        activeCardMap.delete(idx);
+        pushToPool(card);
+      } else {
+        const item = items[idx];
+        if (!item || card.dataset?.path !== item.path) {
+          if (card.parentNode) card.parentNode.removeChild(card);
+          activeCardMap.delete(idx);
+          pushToPool(card);
+        }
+      }
+    }
+
+    visibleStartRow = -1;
+    visibleEndRow = -1;
+    renderVisible();
+  }
+
   function updateThumbSize(newSize) {
     thumbSize = newSize;
     if (isActive) {
@@ -339,6 +372,23 @@ const VirtualGrid = (() => {
     renderVisible();
   }
 
+  async function filterAndSortInWorker(payload) {
+    const token = ++sortToken;
+    let resultItems = null;
+    try {
+      const res = await postToWorker('filterAndSort', payload);
+      if (token !== sortToken) return { cancelled: true, items: null };
+      resultItems = res?.items;
+    } catch (_err) {
+      if (token !== sortToken) return { cancelled: true, items: null };
+    }
+    if (!Array.isArray(resultItems) && typeof GridLogic !== 'undefined' && typeof GridLogic.filterAndSortItems === 'function') {
+      resultItems = GridLogic.filterAndSortItems(payload);
+    }
+    if (token !== sortToken) return { cancelled: true, items: null };
+    return { cancelled: false, items: Array.isArray(resultItems) ? resultItems : [] };
+  }
+
   function getItemAtIndex(index) {
     return items[index] || null;
   }
@@ -348,18 +398,19 @@ const VirtualGrid = (() => {
     scrollContainer.scrollTop = row * rowHeight;
   }
 
-  function ensureIndexVisible(index) {
+  function ensureIndexVisible(index, options = {}) {
     if (!scrollContainer || index < 0 || index >= items.length) return;
     const row = Math.floor(index / columns);
     const rowTop = row * rowHeight;
     const rowBottom = rowTop + rowHeight;
     const scrollTop = scrollContainer.scrollTop;
     const viewportHeight = scrollContainer.clientHeight;
+    const behavior = options && options.smooth ? 'smooth' : 'auto';
 
     if (rowTop < scrollTop) {
-      scrollContainer.scrollTo({ top: rowTop, behavior: 'smooth' });
+      scrollContainer.scrollTo({ top: rowTop, behavior });
     } else if (rowBottom > scrollTop + viewportHeight) {
-      scrollContainer.scrollTo({ top: rowBottom - viewportHeight, behavior: 'smooth' });
+      scrollContainer.scrollTo({ top: rowBottom - viewportHeight, behavior });
     }
   }
 
@@ -408,6 +459,7 @@ const VirtualGrid = (() => {
   return {
     init,
     setItems,
+    updateItems,
     updateThumbSize,
     recalculate,
     renderVisible,
@@ -419,6 +471,7 @@ const VirtualGrid = (() => {
     getRenderedCard,
     getActiveCards: () => activeCardMap,
     sort,
+    filterAndSortInWorker,
     destroy,
   };
 })();

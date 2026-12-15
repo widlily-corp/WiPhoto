@@ -115,6 +115,7 @@ fn test_tier3_cross_feature_combinations_rust() {
         tags: vec!["Eiffel".into(), "Paris".into()],
         is_video: false,
         is_raw: false,
+        ..Default::default()
     };
 
     // Act: Batch save to DB

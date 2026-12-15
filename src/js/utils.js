@@ -173,6 +173,29 @@ const Utils = {
     }, duration);
   },
 
+  /** Non-stacking subtle HUD pill for rapid culling feedback */
+  hudPill(message, accentColor = '', duration = 1200) {
+    if (typeof document === 'undefined' || !document.body) return;
+    let pill = document.getElementById('cull-hud-pill');
+    if (!pill) {
+      pill = Utils.el('div', { id: 'cull-hud-pill', className: 'cull-hud-pill hidden' });
+      document.body.appendChild(pill);
+    }
+    clearTimeout(Utils._hudPillTimer);
+    pill.textContent = message;
+    if (accentColor) {
+      pill.style.setProperty('--hud-accent', accentColor);
+    } else {
+      pill.style.removeProperty('--hud-accent');
+    }
+    pill.classList.remove('hidden');
+    pill.classList.add('visible');
+    Utils._hudPillTimer = setTimeout(() => {
+      pill.classList.remove('visible');
+      pill.classList.add('hidden');
+    }, duration);
+  },
+
   /** Clone selected images paths */
   getSelectedPaths() {
     if (typeof Gallery !== 'undefined' && typeof Gallery.getSelectedImages === 'function') {
@@ -206,6 +229,46 @@ const Utils = {
       return Utils.assetUrl(val);
     }
     return `data:image/jpeg;base64,${val}`;
+  },
+
+  /** Map destination paths returned by move_files back to moved source paths */
+  resolveMovedSourcePaths(sourcePaths, movedDestPaths) {
+    if (!Array.isArray(sourcePaths) || !Array.isArray(movedDestPaths) || movedDestPaths.length === 0) {
+      return [];
+    }
+    if (movedDestPaths.length === sourcePaths.length) {
+      return [...sourcePaths];
+    }
+
+    const splitStemExt = (filePath) => {
+      const name = Utils.getFilename(filePath).toLowerCase();
+      const dot = name.lastIndexOf('.');
+      if (dot <= 0) return { name, stem: name, ext: '' };
+      return { name, stem: name.slice(0, dot), ext: name.slice(dot) };
+    };
+
+    const used = new Set();
+    const matched = [];
+    const srcMeta = sourcePaths.map(splitStemExt);
+
+    for (const destPath of movedDestPaths) {
+      const d = splitStemExt(destPath);
+      let idx = srcMeta.findIndex((s, i) => !used.has(i) && s.name === d.name);
+      if (idx < 0) {
+        idx = srcMeta.findIndex((s, i) => {
+          if (used.has(i) || s.ext !== d.ext) return false;
+          if (!d.stem.startsWith(`${s.stem}_`)) return false;
+          const suffix = d.stem.slice(s.stem.length + 1);
+          return /^\d+$/.test(suffix);
+        });
+      }
+      if (idx >= 0) {
+        used.add(idx);
+        matched.push(sourcePaths[idx]);
+      }
+    }
+
+    return matched;
   },
 
   /** Initialize Refined Minimal custom tooltips from title attributes */

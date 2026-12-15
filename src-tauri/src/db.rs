@@ -175,7 +175,13 @@ pub fn init_db() -> Result<()> {
                 is_video INTEGER NOT NULL,
                 is_raw INTEGER NOT NULL,
                 modified_time INTEGER NOT NULL,
-                embedding BLOB
+                embedding BLOB,
+                lens_model TEXT DEFAULT '',
+                iso INTEGER DEFAULT 0,
+                aperture REAL DEFAULT 0.0,
+                shutter_speed TEXT DEFAULT '',
+                focal_length REAL DEFAULT 0.0,
+                develop_settings TEXT DEFAULT ''
             )",
             [],
         )?;
@@ -184,6 +190,27 @@ pub fn init_db() -> Result<()> {
             [],
         );
         let _ = conn.execute("ALTER TABLE images ADD COLUMN embedding BLOB", []);
+        let _ = conn.execute(
+            "ALTER TABLE images ADD COLUMN lens_model TEXT DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE images ADD COLUMN iso INTEGER DEFAULT 0", []);
+        let _ = conn.execute(
+            "ALTER TABLE images ADD COLUMN aperture REAL DEFAULT 0.0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE images ADD COLUMN shutter_speed TEXT DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE images ADD COLUMN focal_length REAL DEFAULT 0.0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE images ADD COLUMN develop_settings TEXT DEFAULT ''",
+            [],
+        );
 
         conn.execute(
             "CREATE TABLE IF NOT EXISTS face_embeddings (
@@ -202,6 +229,42 @@ pub fn init_db() -> Result<()> {
         )?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_images_gps ON images(gps_latitude, gps_longitude) WHERE gps_latitude IS NOT NULL AND gps_longitude IS NOT NULL",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_images_rating ON images(rating)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_images_flag_status ON images(flag_status)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_images_color_label ON images(color_label)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_images_camera_model ON images(camera_model)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_images_date_taken ON images(date_taken)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_images_modified_time ON images(modified_time)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_images_group_id ON images(group_id)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_images_lens_model ON images(lens_model)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_images_iso ON images(iso)",
             [],
         )?;
         Ok(())
@@ -276,6 +339,12 @@ fn row_to_image_info(row: &rusqlite::Row<'_>) -> Result<ImageInfo> {
     let tags_str: String = row.get(21)?;
     let is_video_int: i32 = row.get(22)?;
     let is_raw_int: i32 = row.get(23)?;
+    let lens_model: String = row.get::<_, Option<String>>(24)?.unwrap_or_default();
+    let iso: u32 = row.get::<_, Option<u32>>(25)?.unwrap_or(0);
+    let aperture: f64 = row.get::<_, Option<f64>>(26)?.unwrap_or(0.0);
+    let shutter_speed: String = row.get::<_, Option<String>>(27)?.unwrap_or_default();
+    let focal_length: f64 = row.get::<_, Option<f64>>(28)?.unwrap_or(0.0);
+    let develop_settings: String = row.get::<_, Option<String>>(29)?.unwrap_or_default();
 
     let gps_location = match (gps_latitude, gps_longitude) {
         (Some(lat), Some(lon)) => Some((lat, lon)),
@@ -309,12 +378,18 @@ fn row_to_image_info(row: &rusqlite::Row<'_>) -> Result<ImageInfo> {
         tags,
         is_video: is_video_int != 0,
         is_raw: is_raw_int != 0,
+        lens_model,
+        iso,
+        aperture,
+        shutter_speed,
+        focal_length,
+        develop_settings,
     })
 }
 
 /// Store a face embedding in the database
 pub fn save_face_embedding(face: &FaceEmbedding) -> Result<()> {
-    let _ = ensure_db_initialized();
+    ensure_db_initialized()?;
     with_db(|conn| {
         let bbox_json =
             serde_json::to_string(&face.bbox).unwrap_or_else(|_| "[0,0,0,0]".to_string());
@@ -336,7 +411,7 @@ pub fn save_face_embedding(face: &FaceEmbedding) -> Result<()> {
 
 /// Replace all face embeddings for a given image path inside a single transaction
 pub fn replace_face_embeddings_for_path(path: &str, faces: &[FaceEmbedding]) -> Result<()> {
-    let _ = ensure_db_initialized();
+    ensure_db_initialized()?;
     with_db(|conn| {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM face_embeddings WHERE path = ?", params![path])?;
@@ -363,9 +438,44 @@ pub fn replace_face_embeddings_for_path(path: &str, faces: &[FaceEmbedding]) -> 
     })
 }
 
+/// Batch replace face embeddings for multiple paths in a single transaction
+pub fn replace_face_embeddings_batch(entries: &[(String, Vec<FaceEmbedding>)]) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    ensure_db_initialized()?;
+    with_db(|conn| {
+        let tx = conn.transaction()?;
+        {
+            let mut del_stmt = tx.prepare("DELETE FROM face_embeddings WHERE path = ?")?;
+            let mut ins_stmt = tx.prepare(
+                "INSERT OR REPLACE INTO face_embeddings (face_id, path, embedding, bbox, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (path, faces) in entries {
+                del_stmt.execute(params![path])?;
+                for face in faces {
+                    let bbox_json = serde_json::to_string(&face.bbox)
+                        .unwrap_or_else(|_| "[0,0,0,0]".to_string());
+                    let embedding_bytes = encode_embedding_bytes(&face.embedding);
+                    ins_stmt.execute(params![
+                        face.face_id,
+                        face.path,
+                        embedding_bytes,
+                        bbox_json,
+                        face.confidence
+                    ])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+
 /// Retrieve all indexed face embeddings
 pub fn get_all_face_embeddings() -> Result<Vec<FaceEmbedding>> {
-    let _ = ensure_db_initialized();
+    ensure_db_initialized()?;
     with_db(|conn| {
         let mut stmt =
             conn.prepare("SELECT face_id, path, embedding, bbox, confidence FROM face_embeddings")?;
@@ -392,8 +502,11 @@ pub fn get_all_face_embeddings() -> Result<Vec<FaceEmbedding>> {
         })?;
 
         let mut faces = Vec::new();
-        for face in rows.flatten() {
-            faces.push(face);
+        for row_res in rows {
+            match row_res {
+                Ok(face) => faces.push(face),
+                Err(e) => log::warn!("Failed to decode face_embeddings row: {}", e),
+            }
         }
         Ok(faces)
     })
@@ -484,50 +597,61 @@ pub fn get_image_embedding(path: &str) -> Result<Option<Vec<f32>>> {
 }
 
 /// Perform vector similarity search across indexed images using stored embeddings
+/// Selects only (path, embedding) during ranking, then fetches full ImageInfo for top matches.
 pub fn search_clip_semantic_db(query_vec: &[f32], limit: usize) -> Result<Vec<(ImageInfo, f32)>> {
-    let _ = ensure_db_initialized();
-    let images_with_emb = with_db(|conn| {
+    ensure_db_initialized()?;
+    let scored_paths = with_db(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT
-                path, filename, thumbnail, phash, sharpness, is_best_in_group, group_id,
-                faces_count, animals_count, gps_latitude, gps_longitude, aspect_ratio,
-                camera_model, date_taken, rating, file_size, width, height,
-                animal_species, color_label, flag_status, tags, is_video, is_raw, embedding
+            "SELECT path, embedding
             FROM images
             WHERE embedding IS NOT NULL AND embedding != '' AND embedding != '[]'",
         )?;
 
         let rows = stmt.query_map([], |row| {
-            let info = row_to_image_info(row)?;
-            let embedding = decode_embedding_value(row.get_ref(24)?);
-            Ok((info, embedding))
+            let path: String = row.get(0)?;
+            let embedding = decode_embedding_value(row.get_ref(1)?);
+            Ok((path, embedding))
         })?;
 
-        let mut list = Vec::new();
-        for item in rows.flatten() {
-            if item.1.is_some() {
-                list.push(item);
+        let mut scored = Vec::new();
+        for row_res in rows {
+            match row_res {
+                Ok((path, Some(img_vec))) => {
+                    let score = crate::onnx::cosine_similarity(query_vec, &img_vec);
+                    if score.is_finite() {
+                        scored.push((path, score));
+                    }
+                }
+                Ok((_, None)) => {}
+                Err(e) => log::warn!("Failed to decode embedding row: {}", e),
             }
         }
-        Ok(list)
+        Ok(scored)
     })?;
 
-    let mut ranked = Vec::new();
-    for (info, emb_opt) in images_with_emb {
-        if let Some(img_vec) = emb_opt {
-            let score = crate::onnx::cosine_similarity(query_vec, &img_vec);
-            if score.is_finite() {
-                ranked.push((info, score));
-            }
-        }
-    }
-
+    let mut ranked = scored_paths;
     ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     if limit > 0 && ranked.len() > limit {
         ranked.truncate(limit);
     }
 
-    Ok(ranked)
+    if ranked.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let top_paths: Vec<String> = ranked.iter().map(|(p, _)| p.clone()).collect();
+    let infos = get_images_by_paths(&top_paths)?;
+    let mut info_map: HashMap<String, ImageInfo> =
+        infos.into_iter().map(|i| (i.path.clone(), i)).collect();
+
+    let mut results = Vec::with_capacity(ranked.len());
+    for (path, score) in ranked {
+        if let Some(info) = info_map.remove(&path) {
+            results.push((info, score));
+        }
+    }
+
+    Ok(results)
 }
 
 fn escape_like_pattern(s: &str) -> String {
@@ -546,7 +670,7 @@ fn escape_like_pattern(s: &str) -> String {
 
 /// Retrieve all cached image mtimes for a given folder path (safe escaped LIKE prefix)
 pub fn get_folder_mtimes(folder: &str) -> Result<HashMap<String, u64>> {
-    let _ = ensure_db_initialized();
+    ensure_db_initialized()?;
     with_db(|conn| {
         let folder_prefix = if folder.ends_with('/') || folder.ends_with('\\') {
             folder.to_string()
@@ -568,30 +692,41 @@ pub fn get_folder_mtimes(folder: &str) -> Result<HashMap<String, u64>> {
         })?;
 
         let mut cache = HashMap::new();
-        for (path_str, val) in rows.flatten() {
-            cache.insert(path_str, val);
+        for row_res in rows {
+            match row_res {
+                Ok((path_str, val)) => {
+                    cache.insert(path_str, val);
+                }
+                Err(e) => log::warn!("Failed to decode folder mtime row: {}", e),
+            }
         }
         Ok(cache)
     })
 }
 
+const IMAGE_SELECT_COLUMNS: &str = "
+    path, filename, thumbnail, phash, sharpness, is_best_in_group, group_id,
+    faces_count, animals_count, gps_latitude, gps_longitude, aspect_ratio,
+    camera_model, date_taken, rating, file_size, width, height,
+    animal_species, color_label, flag_status, tags, is_video, is_raw,
+    COALESCE(lens_model, ''), COALESCE(iso, 0), COALESCE(aperture, 0.0),
+    COALESCE(shutter_speed, ''), COALESCE(focal_length, 0.0), COALESCE(develop_settings, '')";
+
 /// Retrieve all images from the database
 pub fn get_all_images() -> Result<Vec<ImageInfo>> {
-    let _ = ensure_db_initialized();
+    ensure_db_initialized()?;
     with_db(|conn| {
-        let query = "SELECT
-            path, filename, thumbnail, phash, sharpness, is_best_in_group, group_id,
-            faces_count, animals_count, gps_latitude, gps_longitude, aspect_ratio,
-            camera_model, date_taken, rating, file_size, width, height,
-            animal_species, color_label, flag_status, tags, is_video, is_raw
-        FROM images";
+        let query = format!("SELECT {} FROM images", IMAGE_SELECT_COLUMNS);
 
-        let mut stmt = conn.prepare(query)?;
+        let mut stmt = conn.prepare(&query)?;
         let rows = stmt.query_map([], row_to_image_info)?;
 
         let mut results = Vec::new();
-        for info in rows.flatten() {
-            results.push(info);
+        for row_res in rows {
+            match row_res {
+                Ok(info) => results.push(info),
+                Err(e) => log::warn!("Failed to decode image row: {}", e),
+            }
         }
         Ok(results)
     })
@@ -602,7 +737,7 @@ pub type GeotaggedImageRow = (String, String, f64, f64, String, u8);
 
 /// Retrieve only geotagged image rows needed for map clustering
 pub fn get_geotagged_images() -> Result<Vec<GeotaggedImageRow>> {
-    let _ = ensure_db_initialized();
+    ensure_db_initialized()?;
     with_db(|conn| {
         let mut stmt = conn.prepare(
             "SELECT path, filename, gps_latitude, gps_longitude, thumbnail, rating
@@ -620,8 +755,11 @@ pub fn get_geotagged_images() -> Result<Vec<GeotaggedImageRow>> {
             ))
         })?;
         let mut results = Vec::new();
-        for item in rows.flatten() {
-            results.push(item);
+        for row_res in rows {
+            match row_res {
+                Ok(item) => results.push(item),
+                Err(e) => log::warn!("Failed to decode geotagged row: {}", e),
+            }
         }
         Ok(results)
     })
@@ -631,18 +769,14 @@ pub fn get_images_by_paths(paths: &[String]) -> Result<Vec<ImageInfo>> {
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let _ = ensure_db_initialized();
+    ensure_db_initialized()?;
     with_db(|conn| {
         let mut results = Vec::with_capacity(paths.len());
         for chunk in paths.chunks(500) {
             let placeholders: Vec<&str> = vec!["?"; chunk.len()];
             let query = format!(
-                "SELECT
-                path, filename, thumbnail, phash, sharpness, is_best_in_group, group_id,
-                faces_count, animals_count, gps_latitude, gps_longitude, aspect_ratio,
-                camera_model, date_taken, rating, file_size, width, height,
-                animal_species, color_label, flag_status, tags, is_video, is_raw
-            FROM images WHERE path IN ({})",
+                "SELECT {} FROM images WHERE path IN ({})",
+                IMAGE_SELECT_COLUMNS,
                 placeholders.join(", ")
             );
 
@@ -651,8 +785,11 @@ pub fn get_images_by_paths(paths: &[String]) -> Result<Vec<ImageInfo>> {
                 chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
 
             let rows = stmt.query_map(&params[..], row_to_image_info)?;
-            for info in rows.flatten() {
-                results.push(info);
+            for row_res in rows {
+                match row_res {
+                    Ok(info) => results.push(info),
+                    Err(e) => log::warn!("Failed to decode image row by path: {}", e),
+                }
             }
         }
 
@@ -660,12 +797,12 @@ pub fn get_images_by_paths(paths: &[String]) -> Result<Vec<ImageInfo>> {
     })
 }
 
-/// Batch upsert images inside a transaction without wiping stored embeddings
+/// Batch upsert images inside a transaction without wiping stored embeddings, thumbnails, or develop_settings
 pub fn save_images_batch(images: &[(&ImageInfo, u64)]) -> Result<()> {
     if images.is_empty() {
         return Ok(());
     }
-    let _ = ensure_db_initialized();
+    ensure_db_initialized()?;
     with_db(|conn| {
         let tx = conn.transaction()?;
 
@@ -675,33 +812,40 @@ pub fn save_images_batch(images: &[(&ImageInfo, u64)]) -> Result<()> {
                     path, filename, thumbnail, phash, sharpness, is_best_in_group, group_id,
                     faces_count, animals_count, gps_latitude, gps_longitude, aspect_ratio,
                     camera_model, date_taken, rating, file_size, width, height,
-                    animal_species, color_label, flag_status, tags, is_video, is_raw, modified_time
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    animal_species, color_label, flag_status, tags, is_video, is_raw, modified_time,
+                    lens_model, iso, aperture, shutter_speed, focal_length, develop_settings
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(path) DO UPDATE SET
                     filename = excluded.filename,
-                    thumbnail = excluded.thumbnail,
+                    thumbnail = CASE WHEN excluded.thumbnail != '' THEN excluded.thumbnail ELSE images.thumbnail END,
                     phash = COALESCE(excluded.phash, images.phash),
                     sharpness = CASE WHEN excluded.sharpness != 0.0 THEN excluded.sharpness ELSE images.sharpness END,
-                    is_best_in_group = excluded.is_best_in_group,
+                    is_best_in_group = CASE WHEN excluded.is_best_in_group != 0 THEN excluded.is_best_in_group ELSE images.is_best_in_group END,
                     group_id = COALESCE(excluded.group_id, images.group_id),
                     faces_count = CASE WHEN excluded.faces_count > 0 THEN excluded.faces_count ELSE images.faces_count END,
                     animals_count = CASE WHEN excluded.animals_count > 0 THEN excluded.animals_count ELSE images.animals_count END,
-                    gps_latitude = excluded.gps_latitude,
-                    gps_longitude = excluded.gps_longitude,
-                    aspect_ratio = excluded.aspect_ratio,
-                    camera_model = excluded.camera_model,
-                    date_taken = excluded.date_taken,
+                    gps_latitude = COALESCE(excluded.gps_latitude, images.gps_latitude),
+                    gps_longitude = COALESCE(excluded.gps_longitude, images.gps_longitude),
+                    aspect_ratio = CASE WHEN excluded.aspect_ratio != 0.0 THEN excluded.aspect_ratio ELSE images.aspect_ratio END,
+                    camera_model = CASE WHEN excluded.camera_model != '' THEN excluded.camera_model ELSE images.camera_model END,
+                    date_taken = CASE WHEN excluded.date_taken != '' THEN excluded.date_taken ELSE images.date_taken END,
                     rating = excluded.rating,
-                    file_size = excluded.file_size,
-                    width = excluded.width,
-                    height = excluded.height,
+                    file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE images.file_size END,
+                    width = CASE WHEN excluded.width > 0 THEN excluded.width ELSE images.width END,
+                    height = CASE WHEN excluded.height > 0 THEN excluded.height ELSE images.height END,
                     animal_species = CASE WHEN excluded.animal_species != '[]' THEN excluded.animal_species ELSE images.animal_species END,
                     color_label = excluded.color_label,
                     flag_status = excluded.flag_status,
                     tags = excluded.tags,
                     is_video = excluded.is_video,
                     is_raw = excluded.is_raw,
-                    modified_time = excluded.modified_time",
+                    modified_time = excluded.modified_time,
+                    lens_model = CASE WHEN excluded.lens_model != '' THEN excluded.lens_model ELSE images.lens_model END,
+                    iso = CASE WHEN excluded.iso > 0 THEN excluded.iso ELSE images.iso END,
+                    aperture = CASE WHEN excluded.aperture > 0.0 THEN excluded.aperture ELSE images.aperture END,
+                    shutter_speed = CASE WHEN excluded.shutter_speed != '' THEN excluded.shutter_speed ELSE images.shutter_speed END,
+                    focal_length = CASE WHEN excluded.focal_length > 0.0 THEN excluded.focal_length ELSE images.focal_length END,
+                    develop_settings = CASE WHEN excluded.develop_settings != '' THEN excluded.develop_settings ELSE images.develop_settings END",
             )?;
 
             for (info, mtime) in images {
@@ -737,7 +881,13 @@ pub fn save_images_batch(images: &[(&ImageInfo, u64)]) -> Result<()> {
                     tags_str,
                     if info.is_video { 1 } else { 0 },
                     if info.is_raw { 1 } else { 0 },
-                    *mtime as i64
+                    *mtime as i64,
+                    info.lens_model,
+                    info.iso,
+                    info.aperture,
+                    info.shutter_speed,
+                    info.focal_length,
+                    info.develop_settings
                 ])?;
             }
         }
@@ -756,7 +906,7 @@ pub fn update_image_metadata_fields(
     tags: &[String],
     modified_time: u64,
 ) -> Result<()> {
-    let _ = ensure_db_initialized();
+    ensure_db_initialized()?;
     with_db(|conn| {
         let tags_str = serde_json::to_string(tags).unwrap_or_else(|_| "[]".to_string());
         conn.execute(
@@ -769,25 +919,242 @@ pub fn update_image_metadata_fields(
     })
 }
 
-/// Rename/move image path in SQLite (images + face_embeddings)
-pub fn rename_image_path(old_path: &str, new_path: &str, new_filename: &str) -> Result<()> {
-    let _ = ensure_db_initialized();
+/// Rename/move image path in SQLite (images + face_embeddings), optionally updating modified_time
+pub fn rename_image_path_with_mtime(
+    old_path: &str,
+    new_path: &str,
+    new_filename: &str,
+    modified_time: Option<u64>,
+) -> Result<()> {
+    ensure_db_initialized()?;
     with_db(|conn| {
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM images WHERE path = ? AND ? != ?",
             params![new_path, old_path, new_path],
         )?;
-        tx.execute(
-            "UPDATE images SET path = ?, filename = ? WHERE path = ?",
-            params![new_path, new_filename, old_path],
-        )?;
+        if let Some(mtime) = modified_time {
+            tx.execute(
+                "UPDATE images SET path = ?, filename = ?, modified_time = ? WHERE path = ?",
+                params![new_path, new_filename, mtime as i64, old_path],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE images SET path = ?, filename = ? WHERE path = ?",
+                params![new_path, new_filename, old_path],
+            )?;
+        }
         tx.execute(
             "UPDATE face_embeddings SET path = ? WHERE path = ?",
             params![new_path, old_path],
         )?;
         tx.commit()?;
         Ok(())
+    })
+}
+
+/// Rename/move image path in SQLite (images + face_embeddings)
+pub fn rename_image_path(old_path: &str, new_path: &str, new_filename: &str) -> Result<()> {
+    rename_image_path_with_mtime(old_path, new_path, new_filename, None)
+}
+
+/// Cached `(phash, embedding)` tuple per image path.
+pub type CachedPhashEmbeddingMap = HashMap<String, (Option<String>, Option<Vec<f32>>)>;
+
+/// Fetch DB-cached phashes and embeddings for a slice of paths
+pub fn get_cached_phashes_and_embeddings(paths: &[String]) -> Result<CachedPhashEmbeddingMap> {
+    let mut out = HashMap::new();
+    if paths.is_empty() {
+        return Ok(out);
+    }
+    ensure_db_initialized()?;
+    with_db(|conn| {
+        for chunk in paths.chunks(500) {
+            let placeholders: Vec<&str> = vec!["?"; chunk.len()];
+            let query = format!(
+                "SELECT path, phash, embedding FROM images WHERE path IN ({})",
+                placeholders.join(", ")
+            );
+            let mut stmt = conn.prepare(&query)?;
+            let params: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let rows = stmt.query_map(&params[..], |row| {
+                let path: String = row.get(0)?;
+                let phash: Option<String> = row.get(1)?;
+                let emb = decode_embedding_value(row.get_ref(2)?);
+                Ok((path, phash, emb))
+            })?;
+            for (p, phash, emb) in rows.flatten() {
+                out.insert(p, (phash, emb));
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Batch update phash values inside a single transaction
+pub fn update_phashes_batch(updates: &[(String, String)]) -> Result<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    ensure_db_initialized()?;
+    with_db(|conn| {
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("UPDATE images SET phash = ? WHERE path = ?")?;
+            for (path, phash) in updates {
+                stmt.execute(params![phash, path])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Batch update embeddings inside a single transaction
+pub fn update_embeddings_batch(updates: &[(String, Vec<f32>)]) -> Result<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    ensure_db_initialized()?;
+    with_db(|conn| {
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("UPDATE images SET embedding = ? WHERE path = ?")?;
+            for (path, emb) in updates {
+                let bytes = encode_embedding_bytes(emb);
+                stmt.execute(params![bytes, path])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Persist develop_settings JSON for a single image in SQLite (returns true if row existed)
+pub fn save_develop_settings_db(path: &str, settings_json: &str) -> Result<bool> {
+    ensure_db_initialized()?;
+    with_db(|conn| {
+        let updated = conn.execute(
+            "UPDATE images SET develop_settings = ? WHERE path = ?",
+            params![settings_json, path],
+        )?;
+        Ok(updated > 0)
+    })
+}
+
+/// Fetch develop_settings JSON for a single image from SQLite
+pub fn get_develop_settings_db(path: &str) -> Result<Option<String>> {
+    ensure_db_initialized()?;
+    with_db(|conn| {
+        let mut stmt = conn.prepare("SELECT develop_settings FROM images WHERE path = ?")?;
+        let mut rows = stmt.query(params![path])?;
+        if let Some(row) = rows.next()? {
+            let val: Option<String> = row.get(0)?;
+            return Ok(val.filter(|s| !s.is_empty()));
+        }
+        Ok(None)
+    })
+}
+
+/// Batch persist develop_settings JSON for multiple paths in SQLite
+pub fn batch_save_develop_settings_db(paths: &[String], settings_json: &str) -> Result<usize> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    ensure_db_initialized()?;
+    with_db(|conn| {
+        let tx = conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare("UPDATE images SET develop_settings = ? WHERE path = ?")?;
+            for p in paths {
+                updated += stmt.execute(params![settings_json, p])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    })
+}
+
+/// Query distinct metadata facets from the SQLite catalog
+pub fn get_metadata_facets() -> Result<serde_json::Value> {
+    ensure_db_initialized()?;
+    with_db(|conn| {
+        let mut cameras = Vec::<String>::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT camera_model FROM images WHERE camera_model IS NOT NULL AND camera_model != '' ORDER BY camera_model",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for val in rows.flatten() {
+                cameras.push(val);
+            }
+        }
+
+        let mut lenses = Vec::<String>::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT lens_model FROM images WHERE lens_model IS NOT NULL AND lens_model != '' ORDER BY lens_model",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for val in rows.flatten() {
+                lenses.push(val);
+            }
+        }
+
+        let mut isos = Vec::<u32>::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT iso FROM images WHERE iso IS NOT NULL AND iso > 0 ORDER BY iso",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, u32>(0))?;
+            for val in rows.flatten() {
+                isos.push(val);
+            }
+        }
+
+        let mut ratings = Vec::<u8>::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT rating FROM images WHERE rating IS NOT NULL AND rating > 0 ORDER BY rating",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, u8>(0))?;
+            for val in rows.flatten() {
+                ratings.push(val);
+            }
+        }
+
+        let mut flags = Vec::<String>::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT flag_status FROM images WHERE flag_status IS NOT NULL AND flag_status != '' ORDER BY flag_status",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for val in rows.flatten() {
+                flags.push(val);
+            }
+        }
+
+        let mut color_labels = Vec::<String>::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT color_label FROM images WHERE color_label IS NOT NULL AND color_label != '' ORDER BY color_label",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for val in rows.flatten() {
+                color_labels.push(val);
+            }
+        }
+
+        Ok(serde_json::json!({
+            "cameras": cameras,
+            "lenses": lenses,
+            "isos": isos,
+            "ratings": ratings,
+            "flags": flags,
+            "color_labels": color_labels,
+        }))
     })
 }
 
@@ -847,6 +1214,12 @@ mod tests {
             tags: vec!["land".into()],
             is_video: false,
             is_raw: false,
+            lens_model: "Nikkor 24-70mm".into(),
+            iso: 200,
+            aperture: 2.8,
+            shutter_speed: "1/250".into(),
+            focal_length: 50.0,
+            develop_settings: String::new(),
         };
 
         // Act
@@ -912,5 +1285,58 @@ mod tests {
         assert!(!mtimes.contains_key("C:/myXphotos/b.jpg"));
 
         let _ = delete_images_batch(&[info.path, other.path]);
+    }
+
+    #[test]
+    fn test_extended_metadata_rescan_preservation_and_facets() {
+        let _ = init_db();
+        let path = format!("C:/facets_test_{}/p1.jpg", uuid::Uuid::new_v4());
+        let mut info = ImageInfo::new(&path);
+        info.thumbnail = "thumb_valid.jpg".into();
+        info.is_best_in_group = true;
+        info.camera_model = "Sony A7RV".into();
+        info.lens_model = "FE 35mm F1.4 GM".into();
+        info.iso = 400;
+        info.aperture = 1.4;
+        info.shutter_speed = "1/500".into();
+        info.focal_length = 35.0;
+        info.rating = 5;
+        info.flag_status = "picked".into();
+        info.color_label = "green".into();
+        info.develop_settings = "{\"exposure\":15}".into();
+
+        save_images_batch(&[(&info, 100)]).unwrap();
+
+        // Simulate a failed rescan with empty thumbnail / is_best_in_group=false / empty develop_settings
+        let mut failed_rescan = ImageInfo::new(&path);
+        failed_rescan.thumbnail = String::new();
+        failed_rescan.is_best_in_group = false;
+        failed_rescan.rating = 5;
+        failed_rescan.flag_status = "picked".into();
+        failed_rescan.color_label = "green".into();
+        save_images_batch(&[(&failed_rescan, 200)]).unwrap();
+
+        let loaded = get_images_by_paths(std::slice::from_ref(&path)).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].thumbnail, "thumb_valid.jpg");
+        assert!(loaded[0].is_best_in_group);
+        assert_eq!(loaded[0].lens_model, "FE 35mm F1.4 GM");
+        assert_eq!(loaded[0].iso, 400);
+        assert_eq!(loaded[0].develop_settings, "{\"exposure\":15}");
+
+        let facets = get_metadata_facets().unwrap();
+        assert!(facets["cameras"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Sony A7RV"));
+        assert!(facets["lenses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "FE 35mm F1.4 GM"));
+        assert!(facets["isos"].as_array().unwrap().iter().any(|v| v == 400));
+
+        let _ = delete_images_batch(&[path]);
     }
 }

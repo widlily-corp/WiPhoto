@@ -15,6 +15,7 @@ const App = (() => {
     if (typeof Shortcuts !== 'undefined') Shortcuts.init();
     if (typeof Filmstrip !== 'undefined') Filmstrip.init();
     if (typeof CompareMode !== 'undefined') CompareMode.init();
+    if (typeof SurveyMode !== 'undefined') SurveyMode.init();
     if (typeof Search !== 'undefined') {
       Search.init();
     }
@@ -63,77 +64,9 @@ const App = (() => {
     });
 
     // ─── Toolbar Action Bindings ───
-    document.getElementById('btn-delete')?.addEventListener('click', async () => {
-      const selected = Gallery.getSelectedImages();
-      if (selected.length === 0) {
-        Utils.toast('Файлы не выбраны', 'warning');
-        return;
-      }
-      
-      const ok = await API.askConfirm(`Удалить ${selected.length} файл(ов) в корзину WiPhoto?`);
-      if (!ok) return;
-
-      try {
-        const deleted = await API.deleteFiles(selected.map(i => i.path));
-        if (Array.isArray(deleted) && deleted.length > 0) {
-          Gallery.removeImages(deleted);
-          Sidebar.clearPreview();
-          if (state.currentFolder) {
-            Sidebar.loadFolderTree(state.currentFolder);
-          }
-          Utils.toast(`Удалено: ${deleted.length}`, 'success');
-        } else {
-          Utils.toast('Не удалось удалить выбранные файлы', 'warning');
-        }
-      } catch (err) {
-        Utils.toast(`Ошибка удаления: ${err}`, 'error');
-      }
-    });
-
-    document.getElementById('btn-copy')?.addEventListener('click', async () => {
-      const selected = Gallery.getSelectedImages();
-      if (selected.length === 0) {
-        Utils.toast('Файлы не выбраны', 'warning');
-        return;
-      }
-      
-      try {
-        const dest = await API.openFolderDialog();
-        if (!dest) return;
-        
-        const count = await API.copyFiles(selected.map(i => i.path), dest);
-        Utils.toast(`Скопировано файлов: ${count}`, 'success');
-      } catch (err) {
-        Utils.toast(`Ошибка копирования: ${err}`, 'error');
-      }
-    });
-
-    document.getElementById('btn-move')?.addEventListener('click', async () => {
-      const selected = Gallery.getSelectedImages();
-      if (selected.length === 0) {
-        Utils.toast('Файлы не выбраны', 'warning');
-        return;
-      }
-      
-      try {
-        const dest = await API.openFolderDialog();
-        if (!dest) return;
-        
-        const moved = await API.moveFiles(selected.map(i => i.path), dest);
-        if (Array.isArray(moved) && moved.length > 0) {
-          Gallery.removeImages(moved);
-          Sidebar.clearPreview();
-          if (state.currentFolder) {
-            Sidebar.loadFolderTree(state.currentFolder);
-          }
-          Utils.toast(`Перемещено файлов: ${moved.length}`, 'success');
-        } else {
-          Utils.toast('Не удалось переместить выбранные файлы', 'warning');
-        }
-      } catch (err) {
-        Utils.toast(`Ошибка перемещения: ${err}`, 'error');
-      }
-    });
+    document.getElementById('btn-delete')?.addEventListener('click', deleteSelected);
+    document.getElementById('btn-copy')?.addEventListener('click', copySelected);
+    document.getElementById('btn-move')?.addEventListener('click', moveSelected);
 
     document.getElementById('btn-keep-best')?.addEventListener('click', async () => {
       const selected = Gallery.getSelectedImages();
@@ -164,15 +97,13 @@ const App = (() => {
           targets.push(img);
         });
 
-        const XMP_BATCH_SIZE = 8;
-        for (let i = 0; i < targets.length; i += XMP_BATCH_SIZE) {
-          const chunk = targets.slice(i, i + XMP_BATCH_SIZE);
-          await Promise.all(
-            chunk.map(img => API.writeXmpSidecar(img.path, img.rating, img.color_label, img.flag_status, img.tags || []))
-          );
+        const METADATA_BATCH_SIZE = 8;
+        for (let i = 0; i < targets.length; i += METADATA_BATCH_SIZE) {
+          const chunk = targets.slice(i, i + METADATA_BATCH_SIZE);
+          await Promise.all(chunk.map(img => Gallery.persistPhotoMetadata(img)));
         }
 
-        Gallery.applyFilters();
+        Gallery.applyFilters({ sync: true });
         Utils.toast(`Отмечено лучших: ${pickedCount}, отклонено дубликатов: ${rejectedCount}`, 'success');
       } catch (err) {
         Utils.toast(`Ошибка: ${err}`, 'error');
@@ -181,12 +112,12 @@ const App = (() => {
 
     document.getElementById('btn-compare')?.addEventListener('click', () => {
       const selected = Gallery.getSelectedImages();
-      if (selected.length === 2) {
+      if (selected.length >= 2) {
         if (typeof CompareMode !== 'undefined') {
           CompareMode.open(Gallery.getFilteredImages(), selected[0].path, selected[1].path);
         }
       } else {
-        Utils.toast('Для сравнения выберите ровно 2 файла', 'warning');
+        Utils.toast('Для сравнения выберите как минимум 2 файла', 'warning');
       }
     });
 
@@ -195,12 +126,111 @@ const App = (() => {
     });
   }
 
+  async function deleteSelected() {
+    const selected = Gallery.getSelectedImages();
+    if (selected.length === 0) {
+      Utils.toast('Файлы не выбраны', 'warning');
+      return;
+    }
+
+    const ok = await API.askConfirm(`Удалить ${selected.length} файл(ов) в корзину WiPhoto?`);
+    if (!ok) return;
+
+    try {
+      const deleted = await API.deleteFiles(selected.map(i => i.path));
+      if (Array.isArray(deleted) && deleted.length > 0) {
+        Gallery.removeImages(deleted);
+        Sidebar.clearPreview();
+        if (state.currentFolder) {
+          Sidebar.loadFolderTree(state.currentFolder);
+        }
+        Utils.toast(`Удалено: ${deleted.length}`, 'success');
+      } else {
+        Utils.toast('Не удалось удалить выбранные файлы', 'warning');
+      }
+    } catch (err) {
+      Utils.toast(`Ошибка удаления: ${err}`, 'error');
+    }
+  }
+
+  async function copySelected() {
+    const selected = Gallery.getSelectedImages();
+    if (selected.length === 0) {
+      Utils.toast('Файлы не выбраны', 'warning');
+      return;
+    }
+
+    try {
+      const dest = await API.openFolderDialog();
+      if (!dest) return;
+
+      const count = await API.copyFiles(selected.map(i => i.path), dest);
+      Utils.toast(`Скопировано файлов: ${count}`, 'success');
+    } catch (err) {
+      Utils.toast(`Ошибка копирования: ${err}`, 'error');
+    }
+  }
+
+  async function moveSelected() {
+    const selected = Gallery.getSelectedImages();
+    if (selected.length === 0) {
+      Utils.toast('Файлы не выбраны', 'warning');
+      return;
+    }
+
+    try {
+      const dest = await API.openFolderDialog();
+      if (!dest) return;
+
+      const sourcePaths = selected.map(i => i.path);
+      const moved = await API.moveFiles(sourcePaths, dest);
+      if (Array.isArray(moved) && moved.length > 0) {
+        const removedSources = typeof Utils.resolveMovedSourcePaths === 'function'
+          ? Utils.resolveMovedSourcePaths(sourcePaths, moved)
+          : (moved.length === sourcePaths.length ? sourcePaths : moved);
+        if (removedSources.length > 0) Gallery.removeImages(removedSources);
+        Sidebar.clearPreview();
+        if (state.currentFolder) {
+          Sidebar.loadFolderTree(state.currentFolder);
+        }
+        Utils.toast(`Перемещено файлов: ${moved.length}`, 'success');
+      } else {
+        Utils.toast('Не удалось переместить выбранные файлы', 'warning');
+      }
+    } catch (err) {
+      Utils.toast(`Ошибка перемещения: ${err}`, 'error');
+    }
+  }
+
+  function toggleSidebars() {
+    const left = document.getElementById('left-sidebar');
+    const right = document.getElementById('right-sidebar');
+    if (!left && !right) return;
+    const anyExpanded = (left && !left.classList.contains('collapsed')) || (right && !right.classList.contains('collapsed'));
+    if (left) left.classList.toggle('collapsed', anyExpanded);
+    if (right) right.classList.toggle('collapsed', anyExpanded);
+  }
+
+  function toggleZenMode() {
+    const mainApp = document.getElementById('main-app');
+    if (!mainApp) return false;
+    const zen = mainApp.classList.toggle('zen-mode');
+    if (typeof Utils !== 'undefined' && typeof Utils.hudPill === 'function') {
+      Utils.hudPill(zen ? 'Полноэкранный режим без панелей (Shift+Tab)' : 'Панели восстановлены');
+    }
+    return zen;
+  }
+
   // Switch between center views
   function switchView(viewName) {
     // Prevent switching to map/timeline if no folder loaded
     if (viewName !== 'gallery' && viewName !== 'editor' && !state.currentFolder) {
       Utils.toast('Сначала выберите и загрузите папку с фотографиями', 'warning');
       return;
+    }
+
+    if (typeof SurveyMode !== 'undefined' && typeof SurveyMode.isOpen === 'function' && SurveyMode.isOpen()) {
+      SurveyMode.close();
     }
 
     // Toggle views active class
@@ -287,6 +317,11 @@ const App = (() => {
     showDuplicateFinder,
     renderMap,
     openPopupImage,
+    deleteSelected,
+    copySelected,
+    moveSelected,
+    toggleSidebars,
+    toggleZenMode,
     get currentFolder() { return state.currentFolder; },
     set currentFolder(val) { state.currentFolder = val; }
   };

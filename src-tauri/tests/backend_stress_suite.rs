@@ -42,6 +42,7 @@ fn test_database_multi_threaded_concurrency_stress() {
                     tags: vec!["Benchmark".to_string(), format!("T_{}", t_id)],
                     is_video: false,
                     is_raw: false,
+                    ..Default::default()
                 };
 
                 let save_res = db::save_images_batch(&[(&info, 1700000000)]);

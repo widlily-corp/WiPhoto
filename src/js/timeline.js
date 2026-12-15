@@ -6,6 +6,8 @@ const Timeline = (() => {
   let activeThumbEl = null;
   let renderToken = 0;
   let thumbObserver = null;
+  let monthObserver = null;
+  let monthDataMap = new WeakMap();
   let isInitialized = false;
 
   function init() {
@@ -29,6 +31,18 @@ const Timeline = (() => {
       }, {
         root: parent,
         rootMargin: '250px 0px',
+      });
+
+      monthObserver = new IntersectionObserver((entries) => {
+        entries.forEach(entry => {
+          if (!entry.isIntersecting) return;
+          const monthDiv = entry.target;
+          monthObserver.unobserve(monthDiv);
+          hydrateMonthGrid(monthDiv, renderToken);
+        });
+      }, {
+        root: parent,
+        rootMargin: '500px 0px',
       });
     }
 
@@ -147,6 +161,70 @@ const Timeline = (() => {
     }
   }
 
+  function createTimelineThumb(img, idx, token) {
+    const thumb = Utils.el('div', {
+      className: `timeline-thumb${img.flag_status === 'picked' ? ' picked' : ''}${img.flag_status === 'rejected' ? ' rejected' : ''}`,
+      'data-index': String(idx),
+      'data-path': img.path || '',
+      'data-tooltip': img.filename || '',
+    });
+
+    const imgEl = Utils.el('img', {
+      alt: img.filename || '',
+      loading: 'lazy',
+    });
+    thumb.appendChild(imgEl);
+
+    if (img.rating > 0) {
+      thumb.appendChild(Utils.el('span', {
+        className: 'timeline-thumb-rating',
+        textContent: `${img.rating}★`,
+      }));
+    }
+    if (img.flag_status) {
+      thumb.appendChild(Utils.el('span', {
+        className: `timeline-thumb-flag ${img.flag_status}`,
+        textContent: img.flag_status === 'picked' ? '✓' : '✗',
+      }));
+    }
+
+    if (thumbObserver) {
+      thumbObserver.observe(thumb);
+    } else {
+      loadTimelineThumb(thumb, img, token);
+    }
+    return thumb;
+  }
+
+  function hydrateMonthGrid(monthDiv, token) {
+    if (token !== renderToken) return;
+    const meta = monthDataMap.get(monthDiv);
+    if (!meta || meta.hydrated) return;
+    meta.hydrated = true;
+
+    const { grid, items } = meta;
+    let offset = 0;
+    const CHUNK_SIZE = 120;
+
+    function processChunk() {
+      if (token !== renderToken) return;
+      const frag = document.createDocumentFragment();
+      let count = 0;
+      while (offset < items.length && count < CHUNK_SIZE) {
+        const { img, idx } = items[offset++];
+        frag.appendChild(createTimelineThumb(img, idx, token));
+        count++;
+      }
+      grid.appendChild(frag);
+      grid.style.minHeight = '';
+      if (offset < items.length) {
+        requestAnimationFrame(processChunk);
+      }
+    }
+
+    processChunk();
+  }
+
   function render() {
     init();
     const parent = container();
@@ -154,6 +232,8 @@ const Timeline = (() => {
 
     const token = ++renderToken;
     if (thumbObserver) thumbObserver.disconnect();
+    if (monthObserver) monthObserver.disconnect();
+    monthDataMap = new WeakMap();
     activeThumbEl = null;
     parent.innerHTML = '';
 
@@ -200,8 +280,9 @@ const Timeline = (() => {
       return b.localeCompare(a);
     });
 
-    // Build month render tasks so large libraries render incrementally without freezing UI
-    const monthTasks = [];
+    const estCols = Math.max(2, Math.floor(((parent.clientWidth || 800) - 48) / 104));
+    let eagerRemaining = 3; // Hydrate first 3 months immediately, rest lazily on scroll
+
     sortedYears.forEach(year => {
       const yearDiv = Utils.el('div', { className: 'timeline-year' });
       const yearTitle = Utils.el('div', { className: 'timeline-year-title', textContent: year });
@@ -215,65 +296,26 @@ const Timeline = (() => {
         const monthDiv = Utils.el('div', { className: 'timeline-month' });
         const monthTitle = Utils.el('div', {
           className: 'timeline-month-title',
-          textContent: monthInfo.name.toUpperCase(),
+          textContent: `${monthInfo.name.toUpperCase()} (${monthInfo.items.length})`,
         });
         const grid = Utils.el('div', { className: 'timeline-month-grid' });
+        const estRows = Math.ceil(monthInfo.items.length / estCols);
+        grid.style.minHeight = `${Math.max(100, estRows * 104)}px`;
+
         monthDiv.appendChild(monthTitle);
         monthDiv.appendChild(grid);
         yearDiv.appendChild(monthDiv);
 
-        monthTasks.push({ grid, items: monthInfo.items, offset: 0 });
+        monthDataMap.set(monthDiv, { grid, items: monthInfo.items, hydrated: false });
+
+        if (!monthObserver || eagerRemaining > 0) {
+          if (eagerRemaining > 0) eagerRemaining--;
+          hydrateMonthGrid(monthDiv, token);
+        } else {
+          monthObserver.observe(monthDiv);
+        }
       });
     });
-
-    let taskIdx = 0;
-    const CHUNK_SIZE = 120;
-
-    function processChunk() {
-      if (token !== renderToken) return;
-      let count = 0;
-
-      while (taskIdx < monthTasks.length && count < CHUNK_SIZE) {
-        const task = monthTasks[taskIdx];
-        const frag = document.createDocumentFragment();
-
-        while (task.offset < task.items.length && count < CHUNK_SIZE) {
-          const { img, idx } = task.items[task.offset++];
-          const thumb = Utils.el('div', {
-            className: 'timeline-thumb',
-            'data-index': String(idx),
-            'data-path': img.path || '',
-            'data-tooltip': img.filename || '',
-          });
-
-          const imgEl = Utils.el('img', {
-            alt: img.filename || '',
-            loading: 'lazy',
-          });
-          thumb.appendChild(imgEl);
-
-          if (thumbObserver) {
-            thumbObserver.observe(thumb);
-          } else {
-            loadTimelineThumb(thumb, img, token);
-          }
-
-          frag.appendChild(thumb);
-          count++;
-        }
-
-        task.grid.appendChild(frag);
-        if (task.offset >= task.items.length) {
-          taskIdx++;
-        }
-      }
-
-      if (taskIdx < monthTasks.length) {
-        requestAnimationFrame(processChunk);
-      }
-    }
-
-    processChunk();
   }
 
   return { init, render };

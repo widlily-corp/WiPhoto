@@ -21,6 +21,45 @@
   display: none !important;
 }
 
+/* Rule-of-thirds overlay inside crop box */
+.crop-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.crop-grid-v,
+.crop-grid-h {
+  position: absolute;
+  background: rgba(255, 255, 255, 0.32);
+}
+.crop-grid-v {
+  top: 0;
+  bottom: 0;
+  width: 1px;
+}
+.crop-grid-v.v1 { left: 33.3333%; }
+.crop-grid-v.v2 { left: 66.6667%; }
+.crop-grid-h {
+  left: 0;
+  right: 0;
+  height: 1px;
+}
+.crop-grid-h.h1 { top: 33.3333%; }
+.crop-grid-h.h2 { top: 66.6667%; }
+
+.crop-straighten-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+.crop-straighten-group input[type="range"] {
+  width: 110px;
+  accent-color: var(--accent-primary);
+  cursor: pointer;
+}
+
 /* Crop handles */
 .crop-handle {
   position: absolute;

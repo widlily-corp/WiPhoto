@@ -20,6 +20,7 @@ const API = {
   updatePhotoMetadata: (path, rating, colorLabel, flagStatus, tags) =>
     invoke('update_photo_metadata', { path, rating: rating ?? null, colorLabel: colorLabel ?? null, flagStatus: flagStatus ?? null, tags: tags ?? null }),
   getGeotaggedPhotos: () => invoke('get_geotagged_photos'),
+  getMetadataFacets: () => invoke('get_metadata_facets'),
 
   // ─── File Operations ───
   deleteFiles: (paths) => invoke('delete_files', { paths }),
@@ -46,10 +47,13 @@ const API = {
     invoke('save_cropped_edited_image', { path, cropRect: cropRect || null, operations, outputPath: outputPath || null, quality: quality || null }),
   getHistogram: (path) => invoke('get_histogram', { path }),
   getColorPalette: (path, count) => invoke('get_color_palette', { path, count: count || null }),
+  saveDevelopSettings: (path, settingsJson) => invoke('save_develop_settings', { path, settingsJson }),
+  getDevelopSettings: (path) => invoke('get_develop_settings', { path }),
+  batchApplyDevelopSettings: (paths, settingsJson) => invoke('batch_apply_develop_settings', { paths, settingsJson }),
 
   // ─── Export ───
-  exportFiles: (paths, destDir, format, quality, maxWidth, maxHeight, watermarkText) =>
-    invoke('export_files', { paths, destDir, format, quality, maxWidth: maxWidth || null, maxHeight: maxHeight || null, watermarkText: watermarkText || null }),
+  exportFiles: (paths, destDir, format, quality, maxWidth, maxHeight, watermarkText, stripExif) =>
+    invoke('export_files', { paths, destDir, format, quality, maxWidth: maxWidth || null, maxHeight: maxHeight || null, watermarkText: watermarkText || null, stripExif: stripExif ?? null }),
 
   // ─── Settings ───
   loadSettings: () => invoke('load_settings'),

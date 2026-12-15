@@ -9,11 +9,57 @@ function filterAndSortClipResults(results, threshold) {
 
 const Search = (() => {
   let isSemanticSearchActive = false;
+  let aiSearchMode = false;
   let lastSearchResults = [];
   let searchRequestId = 0;
 
+  function syncAiModeUi() {
+    if (typeof document === 'undefined') return;
+    const btn = document.getElementById('btn-ai-search-mode');
+    if (btn) {
+      btn.classList.toggle('active', aiSearchMode || isSemanticSearchActive);
+      btn.setAttribute('aria-pressed', String(aiSearchMode || isSemanticSearchActive));
+    }
+    const searchInput = document.getElementById('search-input');
+    if (searchInput) {
+      searchInput.placeholder = aiSearchMode
+        ? 'AI-поиск (CLIP): опишите сцену и нажмите Enter...'
+        : 'Поиск по имени, тегу, камере...';
+    }
+  }
+
+  function setAiMode(enabled) {
+    aiSearchMode = Boolean(enabled);
+    syncAiModeUi();
+    const searchInput = typeof document !== 'undefined' ? document.getElementById('search-input') : null;
+    const query = searchInput ? searchInput.value.trim() : '';
+    if (aiSearchMode && query.length > 0) {
+      runSemanticSearch(query);
+    } else if (!aiSearchMode && isSemanticSearchActive) {
+      clearSemanticSearch();
+    } else if (typeof Gallery !== 'undefined' && typeof Gallery.applyFilters === 'function') {
+      Gallery.applyFilters();
+    }
+    return aiSearchMode;
+  }
+
+  function toggleAiMode() {
+    return setAiMode(!aiSearchMode);
+  }
+
   function init() {
     const searchInput = document.getElementById('search-input');
+    const aiBtn = document.getElementById('btn-ai-search-mode');
+
+    if (aiBtn) {
+      aiBtn.addEventListener('click', () => {
+        toggleAiMode();
+        if (aiSearchMode && searchInput) {
+          searchInput.focus();
+        }
+      });
+    }
+
     if (searchInput) {
       searchInput.addEventListener('input', () => {
         if (isSemanticSearchActive) {
@@ -24,27 +70,28 @@ const Search = (() => {
       searchInput.addEventListener('keydown', async (e) => {
         if (e.key === 'Enter') {
           const query = searchInput.value.trim();
-          if (query.length > 0 && isSemanticQuery(query)) {
+          if (query.length > 0) {
             e.preventDefault();
             await runSemanticSearch(query);
-          } else if (query.length === 0 && isSemanticSearchActive) {
+          } else if (isSemanticSearchActive) {
             clearSemanticSearch();
           }
         }
       });
     }
+
+    syncAiModeUi();
   }
 
   function isSemanticQuery(query) {
-    if (!query) return false;
-    const words = query.trim().split(/\s+/);
-    return words.length >= 2 || ['собака', 'пляж', 'закат', 'горы', 'семья', 'dog', 'beach', 'sunset', 'mountain', 'family'].includes(words[0].toLowerCase());
+    return typeof query === 'string' && query.trim().length > 0;
   }
 
   function clearSemanticSearch() {
     ++searchRequestId;
     isSemanticSearchActive = false;
     lastSearchResults = [];
+    syncAiModeUi();
     if (typeof Gallery !== 'undefined' && typeof Gallery.clearSemanticSearch === 'function') {
       Gallery.clearSemanticSearch();
     }
@@ -59,12 +106,13 @@ const Search = (() => {
     const reqId = ++searchRequestId;
     try {
       if (typeof window !== 'undefined' && window.API && typeof window.API.searchClipSemantic === 'function') {
-        const rawResults = await window.API.searchClipSemantic(query, limit);
+        const rawResults = await window.API.searchClipSemantic(query.trim(), limit);
         if (reqId !== searchRequestId) return [];
 
         const filtered = filterAndSortClipResults(rawResults, 0.1);
         lastSearchResults = filtered;
         isSemanticSearchActive = true;
+        syncAiModeUi();
 
         if (typeof Gallery !== 'undefined' && typeof Gallery.setSemanticSearchResults === 'function') {
           Gallery.setSemanticSearchResults(filtered);
@@ -89,6 +137,9 @@ const Search = (() => {
     runSemanticSearch,
     clearSemanticSearch,
     isSemanticQuery,
+    setAiMode,
+    toggleAiMode,
+    isAiModeEnabled: () => aiSearchMode,
     get isSemanticSearchActive() { return isSemanticSearchActive; },
     get lastSearchResults() { return lastSearchResults; }
   };

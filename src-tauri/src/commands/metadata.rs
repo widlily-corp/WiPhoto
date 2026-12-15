@@ -278,6 +278,18 @@ pub async fn get_geotagged_photos_cmd() -> Result<Vec<GeoPhoto>, String> {
         .map_err(|e| format!("Task join error: {}", e))?
 }
 
+/// Retrieve distinct metadata facets (cameras, lenses, isos, ratings, flags, color_labels)
+pub fn get_metadata_facets() -> Result<serde_json::Value, String> {
+    crate::db::get_metadata_facets().map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename = "get_metadata_facets")]
+pub async fn get_metadata_facets_cmd() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(get_metadata_facets)
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

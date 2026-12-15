@@ -151,8 +151,44 @@ pub fn init_model() -> Result<(), String> {
     }
 }
 
+fn compute_file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("Failed to open file for SHA-256: {}", e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) => return Err(format!("Failed to read file for SHA-256: {}", e)),
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Verify that a file's SHA-256 matches `expected_hex` (case-insensitive)
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<bool, String> {
+    let actual = compute_file_sha256(path)?;
+    Ok(actual.eq_ignore_ascii_case(expected_hex.trim()))
+}
+
 fn download_model(dest: &Path) -> Result<(), String> {
+    let expected_sha256 = std::env::var("WIPHOTO_ONNX_MODEL_SHA256")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    download_model_with_sha256(dest, expected_sha256.as_deref())
+}
+
+fn download_model_with_sha256(dest: &Path, expected_sha256: Option<&str>) -> Result<(), String> {
     let url = "https://github.com/CVHub520/X-AnyLabeling/releases/download/v0.1.0/yolov8n.onnx";
+    if expected_sha256.is_none() {
+        log::warn!(
+            "ONNX model URL ({}) is configured without a pinned SHA-256 checksum; set WIPHOTO_ONNX_MODEL_SHA256 to enforce integrity verification.",
+            url
+        );
+    }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(60))
@@ -174,7 +210,7 @@ fn download_model(dest: &Path) -> Result<(), String> {
         total_size as f64 / 1_048_576.0
     );
 
-    let tmp_dest = dest.with_extension("onnx.tmp");
+    let tmp_dest = dest.with_extension(format!("onnx.{}.tmp", uuid::Uuid::new_v4()));
     let mut reader = response.into_reader();
     {
         let mut file = fs::File::create(&tmp_dest)
@@ -228,13 +264,23 @@ fn download_model(dest: &Path) -> Result<(), String> {
             .map_err(|e| format!("Failed to sync downloaded model: {}", e))?;
     }
 
-    if fs::rename(&tmp_dest, dest).is_err() {
-        let _ = fs::remove_file(dest);
-        if fs::rename(&tmp_dest, dest).is_err() {
-            fs::copy(&tmp_dest, dest)
-                .map_err(|e| format!("Failed to finalize model file: {}", e))?;
-            let _ = fs::remove_file(&tmp_dest);
+    if let Some(expected) = expected_sha256 {
+        match verify_file_sha256(&tmp_dest, expected) {
+            Ok(true) => log::info!("ONNX model SHA-256 verification passed."),
+            Ok(false) => {
+                let _ = fs::remove_file(&tmp_dest);
+                return Err("ONNX model SHA-256 checksum mismatch".to_string());
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_dest);
+                return Err(format!("ONNX model SHA-256 check failed: {}", e));
+            }
         }
+    }
+
+    if let Err(e) = crate::commands::export::atomic_replace_file(&tmp_dest, dest) {
+        let _ = fs::remove_file(&tmp_dest);
+        return Err(format!("Failed to finalize model file: {}", e));
     }
 
     log::info!("Model download complete!");
@@ -891,5 +937,19 @@ mod tests {
             sim_relevant > sim_irrelevant,
             "Dog on beach query should score higher for dog_beach image than mountain image"
         );
+    }
+
+    #[test]
+    fn test_verify_file_sha256() {
+        let dir = std::env::temp_dir().join(format!("onnx_sha_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.bin");
+        fs::write(&file, b"wiphoto-onnx-test").unwrap();
+
+        let digest = compute_file_sha256(&file).unwrap();
+        assert!(verify_file_sha256(&file, &digest.to_uppercase()).unwrap());
+        assert!(!verify_file_sha256(&file, "0000000000000000").unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

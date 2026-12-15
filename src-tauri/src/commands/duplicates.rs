@@ -213,11 +213,31 @@ pub async fn find_duplicates(
         let counter = AtomicU32::new(0);
         let total = paths.len() as u32;
 
-        // Compute hashes in parallel
-        let hashes: Vec<(String, Option<u64>)> = paths
+        let cached_map = if method == "phash" {
+            crate::db::get_cached_phashes_and_embeddings(&paths).unwrap_or_default()
+        } else {
+            std::collections::HashMap::new()
+        };
+
+        // Compute hashes in parallel, reusing DB-cached phash when available
+        let hashes: Vec<(String, Option<u64>, bool)> = paths
             .par_iter()
             .map(|path| {
-                let hash = get_image_for_hashing(path).and_then(|img| compute_hash(&img, &method));
+                let mut from_cache = false;
+                let hash = if method == "phash" {
+                    if let Some((Some(hex_str), _)) = cached_map.get(path) {
+                        if let Ok(parsed) = u64::from_str_radix(hex_str.trim(), 16) {
+                            from_cache = true;
+                            Some(parsed)
+                        } else {
+                            get_image_for_hashing(path).and_then(|img| compute_hash(&img, &method))
+                        }
+                    } else {
+                        get_image_for_hashing(path).and_then(|img| compute_hash(&img, &method))
+                    }
+                } else {
+                    get_image_for_hashing(path).and_then(|img| compute_hash(&img, &method))
+                };
                 let current = counter.fetch_add(1, Ordering::SeqCst) + 1;
                 if current.is_multiple_of(10) || current == total {
                     let _ = app.emit(
@@ -228,14 +248,30 @@ pub async fn find_duplicates(
                         }),
                     );
                 }
-                (path.clone(), hash)
+                (path.clone(), hash, from_cache)
             })
             .collect();
+
+        if method == "phash" {
+            let phash_updates: Vec<(String, String)> = hashes
+                .iter()
+                .filter_map(|(path, hash_opt, from_cache)| {
+                    if !from_cache {
+                        hash_opt.map(|h| (path.clone(), format!("{:016x}", h)))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !phash_updates.is_empty() {
+                let _ = crate::db::update_phashes_batch(&phash_updates);
+            }
+        }
 
         // Filter out files that couldn't be hashed
         let valid_hashes: Vec<(String, u64)> = hashes
             .into_iter()
-            .filter_map(|(path, hash)| hash.map(|h| (path, h)))
+            .filter_map(|(path, hash, _)| hash.map(|h| (path, h)))
             .collect();
 
         log::info!(
@@ -407,15 +443,15 @@ pub fn index_faces(path: String) -> Result<Vec<FaceEmbedding>, String> {
 
     let is_dummy = crate::onnx::is_dummy_model();
 
-    let embeddings: Vec<FaceEmbedding> = files_to_process
+    let per_file_faces: Vec<(String, Vec<FaceEmbedding>)> = files_to_process
         .par_iter()
-        .flat_map_iter(|file_path| {
+        .filter_map(|file_path| {
             let p_str = file_path.to_string_lossy().to_string();
             let (analysis_opt, vec_emb, decoded_ok) =
                 crate::onnx::analyze_and_extract_embedding(file_path);
 
             if !decoded_ok {
-                return Vec::new();
+                return None;
             }
 
             let detected_faces = analysis_opt.map(|res| res.faces_count).unwrap_or(0);
@@ -429,8 +465,7 @@ pub fn index_faces(path: String) -> Result<Vec<FaceEmbedding>, String> {
             };
 
             if count == 0 {
-                let _ = crate::db::replace_face_embeddings_for_path(&p_str, &[]);
-                return Vec::new();
+                return Some((p_str, Vec::new()));
             }
 
             let path_hash = sha2_hash(&p_str);
@@ -445,9 +480,17 @@ pub fn index_faces(path: String) -> Result<Vec<FaceEmbedding>, String> {
                     embedding: vec_emb.clone(),
                 });
             }
-            let _ = crate::db::replace_face_embeddings_for_path(&p_str, &file_faces);
-            file_faces
+            Some((p_str, file_faces))
         })
+        .collect();
+
+    if !per_file_faces.is_empty() {
+        let _ = crate::db::replace_face_embeddings_batch(&per_file_faces);
+    }
+
+    let embeddings: Vec<FaceEmbedding> = per_file_faces
+        .into_iter()
+        .flat_map(|(_, faces)| faces)
         .collect();
 
     Ok(embeddings)
@@ -495,11 +538,20 @@ pub async fn find_similar_images(
         let total = file_paths.len() as u32;
 
         let _ = crate::onnx::init_model();
+        let cached_map =
+            crate::db::get_cached_phashes_and_embeddings(&file_paths).unwrap_or_default();
 
-        let embeddings: Vec<(String, Vec<f32>)> = file_paths
+        let computed: Vec<(String, Vec<f32>, bool)> = file_paths
             .par_iter()
             .map(|path| {
-                let emb = crate::onnx::extract_image_embedding(std::path::Path::new(path));
+                let (emb, from_cache) = if let Some((_, Some(cached_emb))) = cached_map.get(path) {
+                    (cached_emb.clone(), true)
+                } else {
+                    (
+                        crate::onnx::extract_image_embedding(std::path::Path::new(path)),
+                        false,
+                    )
+                };
                 let current = counter.fetch_add(1, Ordering::SeqCst) + 1;
                 if current.is_multiple_of(10) || current == total {
                     let _ = app.emit(
@@ -510,9 +562,26 @@ pub async fn find_similar_images(
                         }),
                     );
                 }
-                (path.clone(), emb)
+                (path.clone(), emb, from_cache)
             })
             .collect();
+
+        let new_embeddings: Vec<(String, Vec<f32>)> = computed
+            .iter()
+            .filter_map(|(p, emb, from_cache)| {
+                if !from_cache {
+                    Some((p.clone(), emb.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !new_embeddings.is_empty() {
+            let _ = crate::db::update_embeddings_batch(&new_embeddings);
+        }
+
+        let embeddings: Vec<(String, Vec<f32>)> =
+            computed.into_iter().map(|(p, e, _)| (p, e)).collect();
 
         let mut groups: Vec<DuplicateGroup> = Vec::new();
         let mut assigned = vec![false; embeddings.len()];
@@ -628,19 +697,81 @@ pub async fn find_smart_duplicates(
 
     let result = tauri::async_runtime::spawn_blocking(move || {
         let _ = crate::onnx::init_model();
+        let cached_map = crate::db::get_cached_phashes_and_embeddings(&paths).unwrap_or_default();
 
-        let image_data: Vec<(String, u64, Vec<f32>)> = paths
+        let computed_data: Vec<(String, u64, Vec<f32>, bool, bool)> = paths
             .par_iter()
             .map(|p| {
-                let img_opt = get_image_for_hashing(p);
-                let phash = img_opt
-                    .as_ref()
-                    .and_then(|img| compute_hash(img, "phash"))
-                    .unwrap_or(0);
-                let (_analysis, emb, _ok) =
-                    crate::onnx::analyze_and_extract_embedding(std::path::Path::new(p));
-                (p.clone(), phash, emb)
+                let cached_entry = cached_map.get(p);
+                let cached_phash = cached_entry
+                    .and_then(|(ph, _)| ph.as_ref())
+                    .and_then(|hex_str| u64::from_str_radix(hex_str.trim(), 16).ok());
+                let cached_emb = cached_entry.and_then(|(_, emb)| emb.clone());
+
+                let (phash, phash_cached, img_opt) = if let Some(h) = cached_phash {
+                    (h, true, None)
+                } else {
+                    let img = get_image_for_hashing(p);
+                    let h = img
+                        .as_ref()
+                        .and_then(|im| compute_hash(im, "phash"))
+                        .unwrap_or(0);
+                    (h, false, img)
+                };
+
+                let (emb, emb_cached) = if let Some(e) = cached_emb {
+                    (e, true)
+                } else if let Some(ref img) = img_opt {
+                    let analysis = crate::onnx::analyze_dynamic_image(img);
+                    (
+                        crate::onnx::build_embedding_from_decoded(
+                            std::path::Path::new(p),
+                            analysis.as_ref(),
+                            Some(img),
+                        ),
+                        false,
+                    )
+                } else {
+                    let (_analysis, emb, _ok) =
+                        crate::onnx::analyze_and_extract_embedding(std::path::Path::new(p));
+                    (emb, false)
+                };
+
+                (p.clone(), phash, emb, phash_cached, emb_cached)
             })
+            .collect();
+
+        let new_phashes: Vec<(String, String)> = computed_data
+            .iter()
+            .filter_map(|(p, h, _, ph_cached, _)| {
+                if !ph_cached && *h != 0 {
+                    Some((p.clone(), format!("{:016x}", h)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !new_phashes.is_empty() {
+            let _ = crate::db::update_phashes_batch(&new_phashes);
+        }
+
+        let new_embs: Vec<(String, Vec<f32>)> = computed_data
+            .iter()
+            .filter_map(|(p, _, emb, _, emb_cached)| {
+                if !emb_cached {
+                    Some((p.clone(), emb.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !new_embs.is_empty() {
+            let _ = crate::db::update_embeddings_batch(&new_embs);
+        }
+
+        let image_data: Vec<(String, u64, Vec<f32>)> = computed_data
+            .into_iter()
+            .map(|(p, h, e, _, _)| (p, h, e))
             .collect();
 
         let mut groups: Vec<DuplicateGroup> = Vec::new();

@@ -14,6 +14,82 @@ fn get_trash_dir() -> std::path::PathBuf {
     dir
 }
 
+fn unique_dest_path(dest_dir: &Path, filename: &std::ffi::OsStr) -> std::path::PathBuf {
+    let initial = dest_dir.join(filename);
+    if !initial.exists() {
+        return initial;
+    }
+    let fname_path = Path::new(filename);
+    let stem = fname_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let ext = fname_path
+        .extension()
+        .map(|e| e.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let mut counter = 1u32;
+    loop {
+        let candidate_name = if ext.is_empty() {
+            format!("{} ({})", stem, counter)
+        } else {
+            format!("{} ({}).{}", stem, counter, ext)
+        };
+        let candidate = dest_dir.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+fn has_sibling_media(image_path: &Path) -> bool {
+    let Some(parent) = image_path.parent() else {
+        return false;
+    };
+    let Some(target_stem) = image_path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let target_name = image_path.file_name();
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() || p.file_name() == target_name {
+            continue;
+        }
+        let same_stem = p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+            if cfg!(windows) {
+                s.eq_ignore_ascii_case(target_stem)
+            } else {
+                s == target_stem
+            }
+        });
+        if same_stem {
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                if crate::models::image_info::is_supported_extension(ext) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn copy_file_atomic(src: &Path, dest: &Path) -> bool {
+    let tmp = dest.with_extension(format!("tmp_{}", uuid::Uuid::new_v4()));
+    if fs::copy(src, &tmp).is_ok() {
+        if super::export::atomic_replace_file(&tmp, dest).is_ok() {
+            return true;
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    false
+}
+
 fn move_file_resilient(src: &Path, dest: &Path) -> bool {
     if fs::rename(src, dest).is_ok() {
         return true;
@@ -24,6 +100,22 @@ fn move_file_resilient(src: &Path, dest: &Path) -> bool {
         }
         // Source could not be removed (e.g. locked on Windows); roll back destination copy
         let _ = fs::remove_file(dest);
+    }
+    false
+}
+
+fn move_or_replace_resilient(src: &Path, dest: &Path) -> bool {
+    if fs::rename(src, dest).is_ok() {
+        return true;
+    }
+    if super::export::atomic_replace_file(src, dest).is_ok() {
+        return true;
+    }
+    if copy_file_atomic(src, dest) {
+        if fs::remove_file(src).is_ok() {
+            return true;
+        }
+        return false;
     }
     false
 }
@@ -104,6 +196,7 @@ pub fn delete_files(paths: Vec<String>) -> Result<Vec<String>, String> {
             }
         }
 
+        let sibling_needs_xmp = has_sibling_media(src);
         if move_file_resilient(src, &dest) {
             deleted.push(path.clone());
             super::thumbnails::invalidate_thumbnail_cache(path);
@@ -118,7 +211,11 @@ pub fn delete_files(paths: Vec<String>) -> Result<Vec<String>, String> {
             let xmp_src = Path::new(path).with_extension("xmp");
             if xmp_src.exists() {
                 let xmp_dest = dest.with_extension("xmp");
-                let _ = move_file_resilient(&xmp_src, &xmp_dest);
+                if sibling_needs_xmp {
+                    let _ = copy_file_atomic(&xmp_src, &xmp_dest);
+                } else {
+                    let _ = move_file_resilient(&xmp_src, &xmp_dest);
+                }
             }
         }
     }
@@ -159,18 +256,17 @@ pub fn copy_files(paths: Vec<String>, dest_dir: String) -> Result<u32, String> {
             continue;
         }
         let filename = src.file_name().unwrap_or_default();
-        let dest_file = dest.join(filename);
-
-        if dest_file == *src {
+        if dest.join(filename) == *src {
             continue;
         }
+        let dest_file = unique_dest_path(dest, filename);
 
         if fs::copy(src, &dest_file).is_ok() {
             count += 1;
             let xmp_src = src.with_extension("xmp");
             if xmp_src.exists() {
                 let xmp_dest = dest_file.with_extension("xmp");
-                let _ = fs::copy(&xmp_src, &xmp_dest);
+                let _ = copy_file_atomic(&xmp_src, &xmp_dest);
             }
         }
     }
@@ -199,25 +295,40 @@ pub fn move_files(paths: Vec<String>, dest_dir: String) -> Result<Vec<String>, S
             continue;
         }
         let filename = src.file_name().unwrap_or_default();
-        let dest_file = dest.join(filename);
-
-        if dest_file == *src {
+        if dest.join(filename) == *src {
             continue;
         }
+        let dest_file = unique_dest_path(dest, filename);
+        let sibling_needs_xmp = has_sibling_media(src);
 
         if move_file_resilient(src, &dest_file) {
-            moved.push(path.clone());
             super::thumbnails::invalidate_thumbnail_cache(path);
 
             let new_path_str = dest_file.to_string_lossy().to_string();
-            let new_fname = filename.to_string_lossy().to_string();
-            let _ = crate::db::rename_image_path(path, &new_path_str, &new_fname);
+            let new_fname = dest_file
+                .file_name()
+                .unwrap_or(filename)
+                .to_string_lossy()
+                .to_string();
 
             let xmp_src = src.with_extension("xmp");
             if xmp_src.exists() {
                 let xmp_dest = dest_file.with_extension("xmp");
-                let _ = move_file_resilient(&xmp_src, &xmp_dest);
+                if sibling_needs_xmp {
+                    let _ = copy_file_atomic(&xmp_src, &xmp_dest);
+                } else {
+                    let _ = move_or_replace_resilient(&xmp_src, &xmp_dest);
+                }
             }
+
+            let mtime = super::scanner::get_effective_modified_time(&dest_file);
+            let _ = crate::db::rename_image_path_with_mtime(
+                path,
+                &new_path_str,
+                &new_fname,
+                Some(mtime),
+            );
+            moved.push(new_path_str);
         }
     }
 
@@ -233,13 +344,39 @@ pub async fn move_files_cmd(paths: Vec<String>, dest_dir: String) -> Result<Vec<
 
 /// Permanently delete files (from trash)
 pub fn delete_permanently(paths: Vec<String>) -> Result<u32, String> {
+    let trash_dir = get_trash_dir();
+    let metadata_path = trash_dir.join(".trash_metadata.json");
     let mut deleted_paths = Vec::new();
+    let mut deleted_trash_keys = Vec::new();
+
     for path in &paths {
-        if fs::remove_file(path).is_ok() {
+        let p = Path::new(path);
+        let sibling_needs_xmp = has_sibling_media(p);
+        if fs::remove_file(p).is_ok() {
             deleted_paths.push(path.clone());
             super::thumbnails::invalidate_thumbnail_cache(path);
-            let xmp_path = Path::new(path).with_extension("xmp");
-            let _ = fs::remove_file(&xmp_path);
+            if !sibling_needs_xmp {
+                let xmp_path = p.with_extension("xmp");
+                let _ = fs::remove_file(&xmp_path);
+            }
+            if p.parent().is_some_and(|parent| parent == trash_dir) {
+                if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                    deleted_trash_keys.push(fname.to_string());
+                }
+            }
+        }
+    }
+    if !deleted_trash_keys.is_empty() {
+        let _guard = TRASH_METADATA_LOCK.lock();
+        let mut metadata_map = load_trash_metadata_locked(&metadata_path);
+        let mut changed = false;
+        for k in &deleted_trash_keys {
+            if metadata_map.remove(k).is_some() {
+                changed = true;
+            }
+        }
+        if changed {
+            save_trash_metadata_locked(&metadata_path, &metadata_map);
         }
     }
     if !deleted_paths.is_empty() {
@@ -277,6 +414,7 @@ pub fn batch_rename(rename_map: Vec<(String, String)>) -> Result<u32, String> {
             continue;
         }
 
+        let sibling_needs_xmp = has_sibling_media(old_p);
         if fs::rename(old_p, new_p).is_ok() {
             count += 1;
             super::thumbnails::invalidate_thumbnail_cache(old_path);
@@ -285,13 +423,32 @@ pub fn batch_rename(rename_map: Vec<(String, String)>) -> Result<u32, String> {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            let _ = crate::db::rename_image_path(old_path, new_path, &new_fname);
 
             let xmp_old = old_p.with_extension("xmp");
             let xmp_new = new_p.with_extension("xmp");
-            if xmp_old.exists() {
-                let _ = fs::rename(&xmp_old, &xmp_new);
+            if xmp_old.exists() && xmp_old != xmp_new {
+                if sibling_needs_xmp {
+                    let _ = copy_file_atomic(&xmp_old, &xmp_new);
+                } else {
+                    let xmp_target = if xmp_new.exists() && !is_case_only_rename {
+                        unique_dest_path(
+                            xmp_new.parent().unwrap_or_else(|| Path::new(".")),
+                            xmp_new.file_name().unwrap_or_default(),
+                        )
+                    } else {
+                        xmp_new
+                    };
+                    let _ = move_or_replace_resilient(&xmp_old, &xmp_target);
+                }
             }
+
+            let mtime = super::scanner::get_effective_modified_time(new_p);
+            let _ = crate::db::rename_image_path_with_mtime(
+                old_path,
+                new_path,
+                &new_fname,
+                Some(mtime),
+            );
         }
     }
     Ok(count)
@@ -520,7 +677,9 @@ pub fn empty_trash() -> Result<(), String> {
     if let Ok(entries) = fs::read_dir(&trash_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() {
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            } else if path.is_file() {
                 let filename = path
                     .file_name()
                     .unwrap_or_default()
@@ -642,5 +801,77 @@ mod tests {
         assert!(restore_from_trash("../evil.jpg".to_string()).is_err());
         assert!(restore_from_trash("sub/file.jpg".to_string()).is_err());
         assert!(restore_from_trash("sub\\file.jpg".to_string()).is_err());
+    }
+
+    #[test]
+    fn test_copy_and_move_collision_safe_and_sibling_xmp() {
+        let dir = std::env::temp_dir().join(format!("file_ops_coll_{}", uuid::Uuid::new_v4()));
+        let src_dir = dir.join("src");
+        let dest_dir = dir.join("dest");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let existing = dest_dir.join("IMG_1.jpg");
+        fs::write(&existing, b"existing_dest").unwrap();
+
+        let src_jpg = src_dir.join("IMG_1.jpg");
+        let src_cr2 = src_dir.join("IMG_1.cr2");
+        let src_xmp = src_dir.join("IMG_1.xmp");
+        fs::write(&src_jpg, b"new_jpg").unwrap();
+        fs::write(&src_cr2, b"sibling_cr2").unwrap();
+        fs::write(&src_xmp, b"<xmp/>").unwrap();
+
+        // Copy should create IMG_1 (1).jpg without overwriting existing
+        let copied = copy_files(
+            vec![src_jpg.to_string_lossy().to_string()],
+            dest_dir.to_string_lossy().to_string(),
+        )
+        .unwrap();
+        assert_eq!(copied, 1);
+        assert_eq!(fs::read(&existing).unwrap(), b"existing_dest");
+        assert_eq!(
+            fs::read(dest_dir.join("IMG_1 (1).jpg")).unwrap(),
+            b"new_jpg"
+        );
+        assert!(dest_dir.join("IMG_1 (1).xmp").exists());
+
+        // Move IMG_1.jpg -> should create IMG_1 (2).jpg, return actual dest path, and keep src_xmp for IMG_1.cr2
+        let moved = move_files(
+            vec![src_jpg.to_string_lossy().to_string()],
+            dest_dir.to_string_lossy().to_string(),
+        )
+        .unwrap();
+        assert_eq!(moved.len(), 1);
+        assert!(moved[0].ends_with("IMG_1 (2).jpg"));
+        assert!(!src_jpg.exists());
+        assert!(src_xmp.exists(), "Sibling IMG_1.cr2 must keep IMG_1.xmp");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_batch_rename_handles_existing_xmp_without_error() {
+        let dir = std::env::temp_dir().join(format!("file_ops_ren_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let old_img = dir.join("old.jpg");
+        let old_xmp = dir.join("old.xmp");
+        let new_img = dir.join("new.jpg");
+        let pre_xmp = dir.join("new.xmp");
+
+        fs::write(&old_img, b"img").unwrap();
+        fs::write(&old_xmp, b"old_xmp").unwrap();
+        fs::write(&pre_xmp, b"existing_xmp").unwrap();
+
+        let renamed = batch_rename(vec![(
+            old_img.to_string_lossy().to_string(),
+            new_img.to_string_lossy().to_string(),
+        )])
+        .unwrap();
+        assert_eq!(renamed, 1);
+        assert!(new_img.exists());
+        assert!(!old_xmp.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

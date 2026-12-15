@@ -8,7 +8,6 @@ fn settings_path() -> std::path::PathBuf {
 }
 
 /// Load settings from disk
-#[tauri::command]
 pub fn load_settings() -> AppSettings {
     let path = settings_path();
     if path.exists() {
@@ -19,6 +18,14 @@ pub fn load_settings() -> AppSettings {
         }
     }
     AppSettings::default()
+}
+
+/// Non-blocking IPC command to load settings from disk
+#[tauri::command(rename = "load_settings")]
+pub async fn load_settings_cmd() -> AppSettings {
+    tauri::async_runtime::spawn_blocking(load_settings)
+        .await
+        .unwrap_or_default()
 }
 
 /// Save settings to disk atomically

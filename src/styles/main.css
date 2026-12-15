@@ -196,10 +196,13 @@ h1, h2, h3, h4, h5, h6 {
 /* ── Toolbar ── */
 .toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  height: var(--toolbar-height);
-  padding: 0 12px;
+  min-height: var(--toolbar-height);
+  height: auto;
+  gap: 6px 10px;
+  padding: 6px 12px;
   background: var(--bg-secondary);
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
@@ -210,7 +213,67 @@ h1, h2, h3, h4, h5, h6 {
 .toolbar-right {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
+  min-width: 0;
+}
+
+.toolbar-search-group {
+  gap: 4px;
+}
+
+.search-mode-chip {
+  appearance: none;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-family: var(--font-family);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.search-mode-chip:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-hover);
+}
+
+.search-mode-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-primary);
+  color: var(--text-accent);
+}
+
+.toolbar-icon-btn {
+  padding: 5px 8px;
+  min-width: 28px;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+
+#main-app.zen-mode .toolbar,
+#main-app.zen-mode .statusbar {
+  display: none;
+}
+
+#main-app.zen-mode .sidebar {
+  width: 0 !important;
+  min-width: 0 !important;
+  border: none;
+  overflow: hidden;
+}
+
+#main-app.zen-mode .sidebar-content,
+#main-app.zen-mode .sidebar-toggle {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .toolbar-group {
@@ -348,6 +411,33 @@ h1, h2, h3, h4, h5, h6 {
 .search-input:focus {
   border-color: var(--accent-primary);
   width: 220px;
+}
+
+@media (max-width: 1120px) {
+  .toolbar-label {
+    display: none;
+  }
+  .toolbar-divider {
+    margin: 0 4px;
+  }
+  .search-input {
+    width: 130px;
+  }
+  .search-input:focus {
+    width: 170px;
+  }
+  .zoom-slider {
+    width: 60px;
+  }
+}
+
+@media (max-width: 820px) {
+  .toolbar-btn span {
+    display: none;
+  }
+  .view-modes .toolbar-btn span {
+    display: inline;
+  }
 }
 
 /* ── Zoom Slider ── */

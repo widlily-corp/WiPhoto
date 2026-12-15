@@ -204,9 +204,6 @@ const Settings = (() => {
     }
 
     document.getElementById('modal-duplicates')?.classList.remove('hidden');
-
-    // Auto-run search with recommended method (phash)
-    runDuplicateSearch();
   }
 
   // Run Duplicate Finder Search

@@ -18,6 +18,10 @@ self.onmessage = function(e) {
         result = self.GridLogic.sortItems(data);
         self.postMessage({ type: 'sortResult', data: { items: result }, id });
         break;
+      case 'filterAndSort':
+        result = self.GridLogic.filterAndSortItems(data);
+        self.postMessage({ type: 'filterAndSortResult', data: { items: result }, id });
+        break;
       default:
         self.postMessage({ type: 'error', error: `Unknown worker message type: ${type}`, id });
     }

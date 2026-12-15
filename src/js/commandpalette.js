@@ -18,6 +18,24 @@ const CommandPalette = (() => {
           Utils.toast('Выберите как минимум 2 фотографии для сравнения', 'warning');
         }
     }},
+    { id: 'survey-mode', name: 'Режим обзора 2–6 фото (Survey Mode)', group: 'Инструменты', shortcut: 'N', action: () => {
+        if (typeof SurveyMode !== 'undefined') SurveyMode.open(Gallery.getSelectedImages());
+    }},
+    { id: 'toggle-auto-advance', name: 'Вкл/выкл автопереход при отборе (Auto-Advance)', group: 'Оценки и метки', shortcut: 'CapsLock', action: () => {
+        Gallery.toggleAutoAdvance?.();
+    }},
+    { id: 'toggle-quick-collection', name: 'Добавить/убрать из быстрой подборки', group: 'Оценки и метки', shortcut: 'B', action: () => {
+        Gallery.toggleQuickCollection?.();
+    }},
+    { id: 'delete-rejected', name: 'Удалить все отбракованные фото в корзину', group: 'Файлы', shortcut: 'Ctrl+Backspace', action: () => {
+        Gallery.deleteRejected?.();
+    }},
+    { id: 'copy-develop-settings', name: 'Копировать настройки проявки', group: 'Редактирование', shortcut: 'Ctrl+Shift+C', action: () => {
+        Gallery.copyDevelopSettings?.();
+    }},
+    { id: 'paste-develop-settings', name: 'Вставить настройки проявки на выбранные', group: 'Редактирование', shortcut: 'Ctrl+Shift+V', action: () => {
+        Gallery.pasteDevelopSettings?.();
+    }},
 
     // Ratings & Flags
     { id: 'rate-5', name: 'Установить рейтинг: 5 звёзд (★★★★★)', group: 'Оценки и метки', shortcut: '5', action: () => {
@@ -48,6 +66,11 @@ const CommandPalette = (() => {
         Gallery.setFlagStatus('');
         Utils.toast('Флаг снят', 'info');
     }},
+    { id: 'label-red', name: 'Цветовая метка: Красный', group: 'Оценки и метки', shortcut: '6', action: () => Gallery.setColorLabel('red') },
+    { id: 'label-yellow', name: 'Цветовая метка: Жёлтый', group: 'Оценки и метки', shortcut: '7', action: () => Gallery.setColorLabel('yellow') },
+    { id: 'label-green', name: 'Цветовая метка: Зелёный', group: 'Оценки и метки', shortcut: '8', action: () => Gallery.setColorLabel('green') },
+    { id: 'label-blue', name: 'Цветовая метка: Синий', group: 'Оценки и метки', shortcut: '9', action: () => Gallery.setColorLabel('blue') },
+    { id: 'label-purple', name: 'Цветовая метка: Фиолетовый', group: 'Оценки и метки', shortcut: '', action: () => Gallery.setColorLabel('purple') },
 
     // Selection
     { id: 'select-all', name: 'Выделить все изображения', group: 'Выделение', shortcut: 'Ctrl+A', action: () => Gallery.selectAll() },
@@ -59,10 +82,21 @@ const CommandPalette = (() => {
         const el = document.getElementById('search-input');
         if (el) { el.focus(); el.select(); }
     }},
-    { id: 'view-fullscreen', name: 'Полноэкранный просмотр', group: 'Вид', shortcut: 'F', action: () => {
+    { id: 'toggle-ai-search', name: 'Переключить режим AI-поиска (CLIP)', group: 'Навигация', shortcut: '', action: () => {
+        if (typeof Search !== 'undefined' && typeof Search.toggleAiMode === 'function') {
+          Search.toggleAiMode();
+        }
+    }},
+    { id: 'view-fullscreen', name: 'Полноэкранный просмотр (Loupe)', group: 'Вид', shortcut: 'Space', action: () => {
         const sel = Gallery.getSelectedImages();
         if (sel.length > 0) Viewer.open(sel[0]);
         else Utils.toast('Выберите фото для просмотра', 'warning');
+    }},
+    { id: 'toggle-sidebars', name: 'Свернуть/развернуть обе боковые панели', group: 'Вид', shortcut: 'Tab', action: () => {
+        App.toggleSidebars?.();
+    }},
+    { id: 'toggle-zen-mode', name: 'Режим без интерфейса (Fullscreen Chrome)', group: 'Вид', shortcut: 'Shift+Tab', action: () => {
+        App.toggleZenMode?.();
     }},
     { id: 'toggle-inspector', name: 'Свернуть/развернуть панель инспектора', group: 'Вид', shortcut: 'Ctrl+I', action: () => {
         const rightSidebar = document.getElementById('right-sidebar');
@@ -168,7 +202,9 @@ const CommandPalette = (() => {
     { id: 'filter-best', name: 'Фильтр: Показать только лучшие (★)', group: 'Фильтры', shortcut: '', action: () => document.querySelector('.filter-btn[data-filter="best"]')?.click() },
     { id: 'filter-duplicates', name: 'Фильтр: Показать дубликаты', group: 'Фильтры', shortcut: '', action: () => document.querySelector('.filter-btn[data-filter="duplicates"]')?.click() },
     { id: 'filter-picked', name: 'Фильтр: Показать отмеченные (Picked)', group: 'Фильтры', shortcut: '', action: () => document.querySelector('.filter-btn[data-filter="picked"]')?.click() },
-    { id: 'filter-rejected', name: 'Фильтр: Показать отклоненные (Rejected)', group: 'Фильтры', shortcut: '', action: () => document.querySelector('.filter-btn[data-filter="rejected"]')?.click() }
+    { id: 'filter-rejected', name: 'Фильтр: Показать отклоненные (Rejected)', group: 'Фильтры', shortcut: '', action: () => document.querySelector('.filter-btn[data-filter="rejected"]')?.click() },
+    { id: 'filter-quick', name: 'Фильтр: Быстрая подборка', group: 'Фильтры', shortcut: '', action: () => document.querySelector('.collection-btn[data-collection="quick"]')?.click() },
+    { id: 'filter-reset', name: 'Сбросить все фильтры', group: 'Фильтры', shortcut: '', action: () => Gallery.resetAllFilters?.() }
   ];
 
   const palette = () => document.getElementById('command-palette');

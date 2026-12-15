@@ -34,14 +34,22 @@ const WiPhotoMap = (() => {
   const FILMSTRIP_LIMIT = 48;
   const TOUR_STEP_MS = 2200;
   const COLOCATED_EPSILON = 1e-4;
+  const MAX_CONCURRENT_THUMBS = 4;
+  const DRAWER_PAGE_SIZE = 60;
 
   let mapInstance = null;
   let tileLayer = null;
+  let graticuleLayer = null;
   let markerLayerGroup = null;
   let routeLayerGroup = null;
   let superclusterInstance = null;
   let resizeObserver = null;
   let isInitialized = false;
+
+  // Bounded-concurrency thumbnail fetch queue
+  const thumbQueue = [];
+  const inFlightThumbs = new Map();
+  let activeThumbFetches = 0;
 
   // Data & O(1) indexes
   let geotaggedPhotos = [];
@@ -535,8 +543,77 @@ const WiPhotoMap = (() => {
 
   function updateOfflineBadge() {
     const offlineEl = getEl('map-stat-offline');
-    if (!offlineEl) return;
-    offlineEl.classList.toggle('hidden', !isOfflineTiles);
+    if (offlineEl) {
+      offlineEl.classList.toggle('hidden', !isOfflineTiles);
+    }
+    syncOfflineGraticule();
+  }
+
+  function createOfflineGraticuleLayer() {
+    if (typeof L === 'undefined' || typeof L.GridLayer !== 'function') return null;
+    const GraticuleGrid = L.GridLayer.extend({
+      createTile(coords) {
+        if (typeof document === 'undefined') return {};
+        const tile = document.createElement('canvas');
+        const size = this.getTileSize();
+        tile.width = size.x;
+        tile.height = size.y;
+        const ctx = tile.getContext && tile.getContext('2d');
+        if (!ctx) return tile;
+
+        ctx.fillStyle = '#0c0e14';
+        ctx.fillRect(0, 0, size.x, size.y);
+
+        // Subtle graticule grid lines
+        ctx.strokeStyle = 'rgba(113, 118, 224, 0.16)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(size.x, 0);
+        ctx.moveTo(0, 0);
+        ctx.lineTo(0, size.y);
+        ctx.stroke();
+
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.04)';
+        ctx.beginPath();
+        ctx.moveTo(size.x / 2, 0);
+        ctx.lineTo(size.x / 2, size.y);
+        ctx.moveTo(0, size.y / 2);
+        ctx.lineTo(size.x, size.y / 2);
+        ctx.stroke();
+
+        // Tile lat/lon label
+        const n = Math.pow(2, coords.z);
+        const lon = (coords.x / n) * 360 - 180;
+        const latRad = Math.atan(Math.sinh(Math.PI * (1 - (2 * coords.y) / n)));
+        const lat = (latRad * 180) / Math.PI;
+        ctx.fillStyle = 'rgba(142, 146, 155, 0.55)';
+        ctx.font = '10px monospace';
+        ctx.fillText(`${lat.toFixed(1)}°, ${lon.toFixed(1)}°`, 8, 16);
+
+        return tile;
+      }
+    });
+    return new GraticuleGrid({ zIndex: 1 });
+  }
+
+  function syncOfflineGraticule() {
+    if (!mapInstance) return;
+    if (isOfflineTiles) {
+      if (!graticuleLayer) {
+        graticuleLayer = createOfflineGraticuleLayer();
+        if (graticuleLayer && typeof graticuleLayer.addTo === 'function') {
+          graticuleLayer.addTo(mapInstance);
+        } else if (graticuleLayer && typeof mapInstance.addLayer === 'function') {
+          mapInstance.addLayer(graticuleLayer);
+        }
+      }
+    } else if (graticuleLayer) {
+      if (typeof mapInstance.removeLayer === 'function') {
+        mapInstance.removeLayer(graticuleLayer);
+      }
+      graticuleLayer = null;
+    }
   }
 
   function attachTileListeners(layer) {
@@ -928,18 +1005,43 @@ const WiPhotoMap = (() => {
     return { thumbUrl, zeroCopyUrl };
   }
 
+  function pumpMapThumbQueue() {
+    while (activeThumbFetches < MAX_CONCURRENT_THUMBS && thumbQueue.length > 0) {
+      const task = thumbQueue.shift();
+      activeThumbFetches++;
+      Promise.resolve(API.getThumbnail(task.photo.path))
+        .then((res) => {
+          if (res) {
+            const resolvedUrl = safeAssetUrl(res);
+            if (resolvedUrl) {
+              task.photo.thumbnail = res;
+              task.callbacks.forEach(cb => cb(resolvedUrl));
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          activeThumbFetches--;
+          inFlightThumbs.delete(task.photo.path);
+          pumpMapThumbQueue();
+        });
+    }
+  }
+
   function requestAsyncThumbnail(photo, onResolved) {
     if (!photo || !photo.path || typeof API === 'undefined' || typeof API.getThumbnail !== 'function') return;
-    Promise.resolve(API.getThumbnail(photo.path))
-      .then((res) => {
-        if (!res) return;
-        const resolvedUrl = safeAssetUrl(res);
-        if (resolvedUrl) {
-          photo.thumbnail = res;
-          onResolved(resolvedUrl);
-        }
-      })
-      .catch(() => {});
+    if (inFlightThumbs.has(photo.path)) {
+      const existing = inFlightThumbs.get(photo.path);
+      if (onResolved) existing.callbacks.push(onResolved);
+      return;
+    }
+    const entry = {
+      photo,
+      callbacks: onResolved ? [onResolved] : []
+    };
+    inFlightThumbs.set(photo.path, entry);
+    thumbQueue.push(entry);
+    pumpMapThumbQueue();
   }
 
   function applyImgWithResilientThumb(imgEl, photo, thumbUrlArg, zeroCopyUrlArg) {
@@ -1120,58 +1222,87 @@ const WiPhotoMap = (() => {
     const gridEl = getEl('map-cluster-drawer-grid');
     if (!drawer || !gridEl || !superclusterInstance) return;
 
-    const leaves = typeof superclusterInstance.getLeaves === 'function'
-      ? superclusterInstance.getLeaves(clusterId, 100, 0)
+    const allLeaves = typeof superclusterInstance.getLeaves === 'function'
+      ? superclusterInstance.getLeaves(clusterId, Infinity, 0)
       : [];
 
-    if (!leaves || leaves.length === 0) return;
+    if (!allLeaves || allLeaves.length === 0) return;
 
-    if (titleEl) {
-      const countLabel = totalCount > leaves.length
-        ? `${leaves.length} из ${totalCount}`
-        : `${leaves.length}`;
+    let renderedCount = 0;
+
+    const updateTitle = () => {
+      if (!titleEl) return;
+      const total = Math.max(totalCount || 0, allLeaves.length);
+      const countLabel = total > renderedCount
+        ? `${renderedCount} из ${total}`
+        : `${allLeaves.length}`;
       titleEl.textContent = `Снимки в точке (${countLabel})`;
-    }
+    };
+
+    const appendPage = (startIdx, count) => {
+      const existingMoreBtn = gridEl.querySelector ? gridEl.querySelector('.map-drawer-load-more') : null;
+      if (existingMoreBtn && existingMoreBtn.parentNode) {
+        existingMoreBtn.parentNode.removeChild(existingMoreBtn);
+      }
+
+      const endIdx = Math.min(allLeaves.length, startIdx + count);
+      const fragment = document.createDocumentFragment();
+
+      for (let i = startIdx; i < endIdx; i++) {
+        const leafProps = allLeaves[i] && allLeaves[i].properties;
+        if (!leafProps) continue;
+        const photo = photoByPath.get(leafProps.path) || leafProps;
+
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = 'map-drawer-card';
+        card.dataset.path = photo.path || '';
+
+        const img = document.createElement('img');
+        img.className = 'map-drawer-thumb';
+        img.alt = photo.filename || '';
+        img.loading = 'lazy';
+        img.decoding = 'async';
+        applyImgWithResilientThumb(img, photo);
+        card.appendChild(img);
+
+        const meta = document.createElement('div');
+        meta.className = 'map-drawer-meta';
+        const dateStr = formatShortDate(photo.date_taken);
+        const stars = (Number(photo.rating) || 0) > 0 ? ` • ${photo.rating}★` : '';
+        meta.textContent = `${photo.filename || 'Photo'}${dateStr ? ` • ${dateStr}` : ''}${stars}`;
+        card.appendChild(meta);
+
+        card.addEventListener('click', () => {
+          if (typeof Sidebar !== 'undefined' && typeof Sidebar.showPreview === 'function') {
+            Sidebar.showPreview(photo);
+          }
+          openPhotoView(photo.path);
+        });
+
+        fragment.appendChild(card);
+      }
+
+      renderedCount = endIdx;
+      gridEl.appendChild(fragment);
+
+      if (renderedCount < allLeaves.length) {
+        const remaining = allLeaves.length - renderedCount;
+        const moreBtn = document.createElement('button');
+        moreBtn.type = 'button';
+        moreBtn.className = 'map-drawer-load-more';
+        moreBtn.textContent = `Показать ещё (${Math.min(DRAWER_PAGE_SIZE, remaining)} из ${remaining})`;
+        moreBtn.addEventListener('click', () => {
+          appendPage(renderedCount, DRAWER_PAGE_SIZE);
+        });
+        gridEl.appendChild(moreBtn);
+      }
+
+      updateTitle();
+    };
 
     gridEl.textContent = '';
-    const fragment = document.createDocumentFragment();
-
-    for (let i = 0; i < leaves.length; i++) {
-      const leafProps = leaves[i] && leaves[i].properties;
-      if (!leafProps) continue;
-      const photo = photoByPath.get(leafProps.path) || leafProps;
-
-      const card = document.createElement('button');
-      card.type = 'button';
-      card.className = 'map-drawer-card';
-      card.dataset.path = photo.path || '';
-
-      const img = document.createElement('img');
-      img.className = 'map-drawer-thumb';
-      img.alt = photo.filename || '';
-      img.loading = 'lazy';
-      img.decoding = 'async';
-      applyImgWithResilientThumb(img, photo);
-      card.appendChild(img);
-
-      const meta = document.createElement('div');
-      meta.className = 'map-drawer-meta';
-      const dateStr = formatShortDate(photo.date_taken);
-      const stars = (Number(photo.rating) || 0) > 0 ? ` • ${photo.rating}★` : '';
-      meta.textContent = `${photo.filename || 'Photo'}${dateStr ? ` • ${dateStr}` : ''}${stars}`;
-      card.appendChild(meta);
-
-      card.addEventListener('click', () => {
-        if (typeof Sidebar !== 'undefined' && typeof Sidebar.showPreview === 'function') {
-          Sidebar.showPreview(photo);
-        }
-        openPhotoView(photo.path);
-      });
-
-      fragment.appendChild(card);
-    }
-
-    gridEl.appendChild(fragment);
+    appendPage(0, DRAWER_PAGE_SIZE);
     drawer.classList.remove('hidden');
   }
 
@@ -1211,7 +1342,6 @@ const WiPhotoMap = (() => {
     if (dateRange && dateRange !== '—') tooltipParts.push(dateRange);
     if (meta.pickedCount > 0) tooltipParts.push(`✓ ${meta.pickedCount}`);
     const tooltipText = tooltipParts.join(' • ');
-    badge.title = tooltipText;
 
     const clusterIcon = L.divIcon({
       html: badge,
@@ -1855,6 +1985,9 @@ const WiPhotoMap = (() => {
     routeLayerGroup = null;
 
     if (mapInstance) {
+      if (graticuleLayer && typeof mapInstance.removeLayer === 'function') {
+        mapInstance.removeLayer(graticuleLayer);
+      }
       if (typeof mapInstance.off === 'function') {
         mapInstance.off();
       }
@@ -1862,6 +1995,10 @@ const WiPhotoMap = (() => {
         mapInstance.remove();
       }
     }
+    graticuleLayer = null;
+    thumbQueue.length = 0;
+    inFlightThumbs.clear();
+    activeThumbFetches = 0;
     mapInstance = null;
     tileLayer = null;
 

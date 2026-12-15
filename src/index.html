@@ -38,7 +38,7 @@
         </div>
         <h1 class="welcome-title">WiPhoto</h1>
         <p class="welcome-subtitle">Профессиональный менеджер и редактор фотографий</p>
-        <div class="welcome-version">v5.1.8 · Widlily Corporation</div>
+        <div class="welcome-version">v5.2.0 · Widlily Corporation</div>
 
         <div class="welcome-actions">
           <button id="btn-select-folder" class="btn btn-primary btn-glow">
@@ -94,8 +94,9 @@
         </div>
       </div>
       <div class="toolbar-right">
-        <div class="toolbar-group">
-          <input type="text" id="search-input" class="search-input" placeholder="Поиск по имени..." />
+        <div class="toolbar-group toolbar-search-group">
+          <input type="text" id="search-input" class="search-input" placeholder="Поиск по имени, тегу, камере..." />
+          <button type="button" id="btn-ai-search-mode" class="search-mode-chip" title="Режим семантического AI-поиска (Enter)">✨ AI Поиск</button>
         </div>
         <div class="toolbar-divider"></div>
         <div class="toolbar-group">
@@ -107,6 +108,7 @@
             <option value="camera">По камере</option>
             <option value="rating">По рейтингу</option>
           </select>
+          <button type="button" class="toolbar-btn toolbar-icon-btn" id="btn-sort-dir" title="Направление сортировки" data-dir="1">↑</button>
         </div>
         <div class="toolbar-divider"></div>
         <div class="toolbar-group">
@@ -115,6 +117,12 @@
         </div>
         <div class="toolbar-divider"></div>
         <div class="toolbar-group">
+          <button type="button" class="toolbar-btn" id="btn-auto-advance" title="Автопереход при оценке и флаге (CapsLock)">
+            <span>Автопереход</span>
+          </button>
+          <button type="button" class="toolbar-btn" id="btn-survey" title="Режим обзора 2–6 фото (N)">
+            <span>Обзор (N)</span>
+          </button>
           <button class="toolbar-btn" id="btn-slideshow" title="Слайдшоу (F8)">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <polygon points="5 3 19 12 5 21 5 3"/>
@@ -155,6 +163,7 @@
             <div class="sidebar-section-title">КОЛЛЕКЦИИ</div>
             <div id="smart-collections" class="smart-collections">
               <button class="collection-btn" data-collection="all">📁 Все фото <span class="badge" id="badge-all">0</span></button>
+              <button class="collection-btn" data-collection="quick">📌 Быстрая подборка <span class="badge" id="badge-quick">0</span></button>
               <button class="collection-btn" data-collection="faces">👤 С лицами <span class="badge" id="badge-faces">0</span></button>
               <button class="collection-btn" data-collection="videos">🎬 Видео <span class="badge" id="badge-videos">0</span></button>
               <button class="collection-btn" data-collection="raw">📷 RAW <span class="badge" id="badge-raw">0</span></button>
@@ -183,6 +192,56 @@
       <div id="center-area" class="center-area">
         <!-- Gallery View -->
         <div id="view-gallery" class="view active">
+          <div id="library-filter-bar" class="library-filter-bar" role="region" aria-label="Фильтры библиотеки">
+            <div class="filter-bar-group" id="filter-flag-group" role="group" aria-label="Флаг">
+              <button type="button" class="filter-pill active" data-flag="all" title="Все флаги">Все</button>
+              <button type="button" class="filter-pill" data-flag="picked" title="Отобранные (P)">✓</button>
+              <button type="button" class="filter-pill" data-flag="unflagged" title="Без флага (U)">○</button>
+              <button type="button" class="filter-pill" data-flag="rejected" title="Отклонённые (X)">✗</button>
+            </div>
+            <div class="filter-bar-divider"></div>
+            <div class="filter-bar-group filter-rating-group" id="filter-rating-group" role="group" aria-label="Минимальный рейтинг">
+              <button type="button" class="filter-star-btn" data-min-rating="1" title="1★ и выше">★</button>
+              <button type="button" class="filter-star-btn" data-min-rating="2" title="2★ и выше">★</button>
+              <button type="button" class="filter-star-btn" data-min-rating="3" title="3★ и выше">★</button>
+              <button type="button" class="filter-star-btn" data-min-rating="4" title="4★ и выше">★</button>
+              <button type="button" class="filter-star-btn" data-min-rating="5" title="5★">★</button>
+            </div>
+            <div class="filter-bar-divider"></div>
+            <div class="filter-bar-group filter-color-group" id="filter-color-group" role="group" aria-label="Цветовые метки">
+              <button type="button" class="filter-color-dot red" data-color="red" title="Красный (6)"></button>
+              <button type="button" class="filter-color-dot yellow" data-color="yellow" title="Жёлтый (7)"></button>
+              <button type="button" class="filter-color-dot green" data-color="green" title="Зелёный (8)"></button>
+              <button type="button" class="filter-color-dot blue" data-color="blue" title="Синий (9)"></button>
+              <button type="button" class="filter-color-dot purple" data-color="purple" title="Фиолетовый"></button>
+            </div>
+            <div class="filter-bar-divider"></div>
+            <div class="filter-bar-group" id="filter-media-group" role="group" aria-label="Тип файла">
+              <button type="button" class="filter-pill active" data-media="all">Все</button>
+              <button type="button" class="filter-pill" data-media="photo">Фото</button>
+              <button type="button" class="filter-pill" data-media="raw">RAW</button>
+              <button type="button" class="filter-pill" data-media="video">Видео</button>
+              <button type="button" class="filter-pill" data-media="edited">С правками</button>
+            </div>
+            <div class="filter-bar-divider"></div>
+            <div class="filter-bar-group filter-facets-group">
+              <select id="filter-camera-select" class="filter-facet-select" title="Камера">
+                <option value="">Камера: все</option>
+              </select>
+              <select id="filter-lens-select" class="filter-facet-select" title="Объектив">
+                <option value="">Объектив: все</option>
+              </select>
+              <select id="filter-iso-select" class="filter-facet-select" title="ISO">
+                <option value="">ISO: все</option>
+              </select>
+            </div>
+            <button type="button" id="btn-delete-rejected" class="filter-action-btn danger hidden" title="Удалить все отклонённые в корзину (Ctrl+Backspace)">🗑️ Удалить отбракованные</button>
+            <button type="button" id="btn-reset-filters" class="filter-action-btn hidden" title="Сбросить все активные фильтры">Сбросить фильтры</button>
+          </div>
+          <div id="library-breadcrumb-bar" class="library-breadcrumb-bar hidden">
+            <span id="library-breadcrumb-path" class="library-breadcrumb-path"></span>
+            <div id="library-active-chips" class="library-active-chips"></div>
+          </div>
           <div id="gallery-scan-progress" class="gallery-scan-progress hidden">
             <div class="gallery-scan-progress-bar" id="gallery-progress-bar"></div>
           </div>
@@ -202,14 +261,16 @@
               </div>
             </div>
           </div>
-          <div id="gallery-grid" class="gallery-grid"></div>
-          <div id="gallery-empty" class="gallery-empty hidden">
-            <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" opacity="0.3">
-              <rect x="3" y="3" width="18" height="18" rx="2"/>
-              <circle cx="8.5" cy="8.5" r="1.5"/>
-              <polyline points="21 15 16 10 5 21"/>
-            </svg>
-            <p>Нет файлов для отображения</p>
+          <div id="gallery-scroll-container" class="gallery-scroll-container">
+            <div id="gallery-grid" class="gallery-grid"></div>
+            <div id="gallery-empty" class="gallery-empty hidden">
+              <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" opacity="0.3">
+                <rect x="3" y="3" width="18" height="18" rx="2"/>
+                <circle cx="8.5" cy="8.5" r="1.5"/>
+                <polyline points="21 15 16 10 5 21"/>
+              </svg>
+              <p>Нет файлов для отображения</p>
+            </div>
           </div>
         </div>
 
@@ -279,7 +340,7 @@
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                     <rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="14" x2="21" y2="14"/>
                   </svg>
-                  <span>Свернуть/развернуть ленту</span>
+                  <span>Лента</span>
                 </button>
               </div>
             </div>
@@ -335,7 +396,7 @@
           <div class="editor-layout">
             <div class="editor-canvas-area">
               <div class="editor-toolbar">
-                <button class="editor-tool-btn" id="btn-editor-back" title="Назад в галерею">
+                <button class="editor-tool-btn" id="btn-editor-back" title="Назад в галерею (Esc)">
                   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>
                   </svg>
@@ -353,28 +414,31 @@
                     </svg>
                   </button>
                   <div class="toolbar-divider"></div>
-                  <button class="editor-tool-btn" id="btn-before-after" title="До/После">
+                  <button class="editor-tool-btn" id="btn-before-after" title="До/После (\)">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                       <rect x="2" y="3" width="20" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/>
                     </svg>
                     До/После
                   </button>
-                  <button class="editor-tool-btn" id="btn-crop-tool" title="Кадрировать">
+                  <button class="editor-tool-btn" id="btn-split-wipe" title="Шторка До/После (Y)">Шторка</button>
+                  <button class="editor-tool-btn" id="btn-crop-tool" title="Кадрировать и выровнять (R)">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                       <path d="M6 2v16h16M2 6h16v16"/>
                     </svg>
                     Обрезка
                   </button>
                   <div class="toolbar-divider"></div>
-                  <button class="editor-tool-btn" id="btn-zoom-fit" title="По размеру окна">Fit</button>
-                  <button class="editor-tool-btn" id="btn-zoom-100" title="100%">100%</button>
+                  <button class="editor-tool-btn active" id="btn-zoom-fit" title="По размеру окна (Z)">Fit</button>
+                  <button class="editor-tool-btn" id="btn-zoom-100" title="100% масштаб (Z)">100%</button>
                 </div>
                 <div class="editor-toolbar-right">
-                  <button class="editor-tool-btn" id="btn-rotate-cw" title="Повернуть">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                      <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
-                    </svg>
-                  </button>
+                  <button class="editor-tool-btn" id="btn-copy-edits" title="Копировать настройки (Ctrl+Shift+C)">Копир.</button>
+                  <button class="editor-tool-btn" id="btn-paste-edits" title="Вставить настройки (Ctrl+Shift+V)">Вставить</button>
+                  <button class="editor-tool-btn" id="btn-previous-edits" title="Применить настройки предыдущего фото">Пред.</button>
+                  <button class="editor-tool-btn" id="btn-reset-all" title="Сбросить все настройки">Сброс</button>
+                  <div class="toolbar-divider"></div>
+                  <button class="editor-tool-btn" id="btn-rotate-ccw" title="Повернуть на 90° влево">↺</button>
+                  <button class="editor-tool-btn" id="btn-rotate-cw" title="Повернуть на 90° вправо">↻</button>
                   <button class="editor-tool-btn" id="btn-flip-h" title="Отразить по горизонтали">↔</button>
                   <button class="editor-tool-btn" id="btn-flip-v" title="Отразить по вертикали">↕</button>
                   <div class="toolbar-divider"></div>
@@ -388,24 +452,46 @@
                 </div>
               </div>
 
-              <!-- Crop Ratio Sub-toolbar -->
+              <!-- Crop & Straighten Sub-toolbar -->
               <div class="editor-toolbar crop-ratio-toolbar hidden" id="crop-ratio-toolbar">
-                <span class="editor-preset-label">Соотношение сторон:</span>
+                <span class="editor-preset-label">Формат:</span>
                 <button class="editor-tool-btn active" data-ratio="free">Свободное</button>
                 <button class="editor-tool-btn" data-ratio="1">1:1</button>
                 <button class="editor-tool-btn" data-ratio="1.7777777777777777">16:9</button>
                 <button class="editor-tool-btn" data-ratio="1.3333333333333333">4:3</button>
                 <button class="editor-tool-btn" data-ratio="1.5">3:2</button>
+                <button class="editor-tool-btn" id="btn-crop-swap-orientation" title="Поменять портрет/альбом">⇄</button>
                 <div class="toolbar-divider"></div>
-                <button class="editor-tool-btn btn-save" id="btn-crop-apply">Применить</button>
-                <button class="editor-tool-btn btn-secondary" id="btn-crop-cancel">Отмена</button>
+                <div class="crop-straighten-group">
+                  <label for="crop-straighten-input" title="Двойной клик для сброса">Горизонт</label>
+                  <input type="range" id="crop-straighten-input" min="-45" max="45" step="0.5" value="0" />
+                  <span id="crop-straighten-value" class="slider-value">0°</span>
+                </div>
+                <div class="toolbar-divider"></div>
+                <button class="editor-tool-btn btn-save" id="btn-crop-apply" title="Применить (Enter)">Применить</button>
+                <button class="editor-tool-btn btn-secondary" id="btn-crop-cancel" title="Отмена (Esc)">Отмена</button>
               </div>
 
               <div class="editor-canvas" id="editor-canvas">
                 <div class="editor-canvas-wrapper" id="editor-canvas-wrapper">
                   <img id="editor-image" src="" alt="Editor" />
+                  <canvas id="editor-gpu-canvas" class="editor-gpu-canvas hidden"></canvas>
+                  <canvas id="editor-clipping-canvas" class="editor-clipping-canvas hidden"></canvas>
+                  <img id="editor-before-image" class="editor-before-image hidden" src="" alt="Before" />
+                  <div id="before-after-wipe" class="before-after-wipe hidden">
+                    <div class="wipe-line"></div>
+                    <div class="wipe-handle" title="Перетащите для сравнения До/После">⇆</div>
+                    <span class="wipe-badge wipe-badge-before">До</span>
+                    <span class="wipe-badge wipe-badge-after">После</span>
+                  </div>
                   <!-- Crop Box Overlay -->
                   <div id="crop-box" class="crop-box hidden">
+                    <div class="crop-grid">
+                      <span class="crop-grid-v v1"></span>
+                      <span class="crop-grid-v v2"></span>
+                      <span class="crop-grid-h h1"></span>
+                      <span class="crop-grid-h h2"></span>
+                    </div>
                     <div class="crop-handle nw"></div>
                     <div class="crop-handle n"></div>
                     <div class="crop-handle ne"></div>
@@ -417,87 +503,190 @@
                   </div>
                 </div>
               </div>
-              </div>
+            </div>
             <div class="editor-controls" id="editor-controls">
-              <div class="editor-controls-header">Настройки</div>
-              <div class="editor-controls-scroll">
-                <!-- Light -->
-                <div class="control-group">
-                  <div class="control-group-title">Свет</div>
-                  <div class="slider-control" data-tool="exposure">
-                    <label>Экспозиция</label><input type="range" min="-200" max="200" value="0" /><span class="slider-value">0</span>
-                  </div>
-                  <div class="slider-control" data-tool="contrast">
-                    <label>Контраст</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
-                  </div>
-                  <div class="slider-control" data-tool="highlights">
-                    <label>Светлые</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
-                  </div>
-                  <div class="slider-control" data-tool="shadows">
-                    <label>Тени</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
-                  </div>
-                  <div class="slider-control" data-tool="whites">
-                    <label>Белые</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
-                  </div>
-                  <div class="slider-control" data-tool="blacks">
-                    <label>Чёрные</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
-                  </div>
-                </div>
-                <!-- Color -->
-                <div class="control-group">
-                  <div class="control-group-title">Цвет</div>
-                  <div class="slider-control" data-tool="temperature">
-                    <label>Температура</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
-                  </div>
-                  <div class="slider-control" data-tool="tint">
-                    <label>Оттенок</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
-                  </div>
-                  <div class="slider-control" data-tool="vibrance">
-                    <label>Сочность</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
-                  </div>
-                  <div class="slider-control" data-tool="saturation">
-                    <label>Насыщенность</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
-                  </div>
-                </div>
-                <!-- Detail -->
-                <div class="control-group">
-                  <div class="control-group-title">Детали</div>
-                  <div class="slider-control" data-tool="clarity">
-                    <label>Чёткость</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
-                  </div>
-                  <div class="slider-control" data-tool="sharpness">
-                    <label>Резкость</label><input type="range" min="0" max="100" value="0" /><span class="slider-value">0</span>
-                  </div>
-                </div>
-                <!-- Effects -->
-                <div class="control-group">
-                  <div class="control-group-title">Эффекты</div>
-                  <div class="slider-control" data-tool="vignette">
-                    <label>Виньетка</label><input type="range" min="0" max="100" value="0" /><span class="slider-value">0</span>
-                  </div>
-                </div>
+              <div class="editor-controls-header">
+                <span>Проявка</span>
+                <span id="editor-photo-counter" class="editor-photo-counter"></span>
               </div>
 
-              <!-- Presets Section -->
-              <div class="control-group">
-                <div class="control-group-title">Пресеты</div>
-                <div class="preset-buttons preset-grid">
-                  <button class="editor-tool-btn preset-btn btn-preset-mini" id="btn-preset-cinematic">Cinematic</button>
-                  <button class="editor-tool-btn preset-btn btn-preset-mini" id="btn-preset-bw">BW Classic</button>
-                  <button class="editor-tool-btn preset-btn btn-preset-mini" id="btn-preset-vibrant">Vibrant</button>
-                  <button class="editor-tool-btn preset-btn btn-preset-mini" id="btn-preset-moody">Moody</button>
-                  <button class="editor-tool-btn preset-btn btn-preset-mini" id="btn-preset-film">Film Grain</button>
-                  <button class="editor-tool-btn preset-btn btn-preset-mini" id="btn-preset-warm">Warm Edit</button>
-                </div>
-                <div class="presets-save-container">
-                  <button class="editor-tool-btn btn-secondary btn-sm btn-preset-save" id="btn-save-preset">Сохранить пресет</button>
-                  <div id="custom-presets-list" class="custom-presets-list presets-custom-list"></div>
-                </div>
+              <!-- Live Develop Histogram & Clipping Triangles -->
+              <div class="editor-histogram-box">
+                <button class="clipping-tri shadow" id="btn-clipping-shadow" title="Отсечение теней (J)">▲</button>
+                <canvas id="editor-histogram" class="editor-histogram-canvas" width="248" height="72"></canvas>
+                <button class="clipping-tri highlight" id="btn-clipping-highlight" title="Отсечение светов (J)">▲</button>
               </div>
-              <!-- History -->
-              <div class="editor-history">
-                <div class="control-group-title">История</div>
-                <div id="history-list" class="history-list"></div>
+
+              <div class="editor-controls-scroll">
+                <!-- Basic -->
+                <details class="develop-section" open>
+                  <summary class="develop-section-header">Основные</summary>
+                  <div class="develop-section-body">
+                    <div class="control-group-title">Баланс белого</div>
+                    <div class="slider-control" data-tool="temperature">
+                      <label>Температура</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="slider-control" data-tool="tint">
+                      <label>Оттенок</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="control-group-title">Тон</div>
+                    <div class="slider-control" data-tool="exposure">
+                      <label>Экспозиция</label><input type="range" min="-200" max="200" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="slider-control" data-tool="contrast">
+                      <label>Контраст</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="slider-control" data-tool="highlights">
+                      <label>Светлые</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="slider-control" data-tool="shadows">
+                      <label>Тени</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="slider-control" data-tool="whites">
+                      <label>Белые</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="slider-control" data-tool="blacks">
+                      <label>Чёрные</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="control-group-title">Присутствие</div>
+                    <div class="slider-control" data-tool="clarity">
+                      <label>Чёткость</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="slider-control" data-tool="dehaze">
+                      <label>Удаление дымки</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="slider-control" data-tool="vibrance">
+                      <label>Сочность</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="slider-control" data-tool="saturation">
+                      <label>Насыщенность</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                  </div>
+                </details>
+
+                <!-- Tone Curve -->
+                <details class="develop-section">
+                  <summary class="develop-section-header">Тоновая кривая</summary>
+                  <div class="develop-section-body">
+                    <div class="curve-toolbar">
+                      <div class="curve-channels">
+                        <button class="curve-channel-btn active" data-channel="rgb">RGB</button>
+                        <button class="curve-channel-btn ch-r" data-channel="r">R</button>
+                        <button class="curve-channel-btn ch-g" data-channel="g">G</button>
+                        <button class="curve-channel-btn ch-b" data-channel="b">B</button>
+                      </div>
+                      <button class="editor-tool-btn btn-mini" id="btn-curve-reset" title="Сбросить кривую">Сброс</button>
+                    </div>
+                    <canvas id="tone-curve-canvas" class="tone-curve-canvas" width="244" height="170"></canvas>
+                    <div class="develop-hint">Клик: добавить точку · ПКМ / 2×клик: удалить</div>
+                  </div>
+                </details>
+
+                <!-- HSL Mixer -->
+                <details class="develop-section">
+                  <summary class="develop-section-header">HSL / Цвет</summary>
+                  <div class="develop-section-body">
+                    <div class="hsl-header-row">
+                      <div class="hsl-chips" id="hsl-color-chips">
+                        <button class="hsl-color-chip active" data-hsl-index="0" title="Красный" style="--chip-color:#ef4444"></button>
+                        <button class="hsl-color-chip" data-hsl-index="1" title="Оранжевый" style="--chip-color:#f97316"></button>
+                        <button class="hsl-color-chip" data-hsl-index="2" title="Жёлтый" style="--chip-color:#eab308"></button>
+                        <button class="hsl-color-chip" data-hsl-index="3" title="Зелёный" style="--chip-color:#22c55e"></button>
+                        <button class="hsl-color-chip" data-hsl-index="4" title="Аква" style="--chip-color:#06b6d4"></button>
+                        <button class="hsl-color-chip" data-hsl-index="5" title="Синий" style="--chip-color:#3b82f6"></button>
+                        <button class="hsl-color-chip" data-hsl-index="6" title="Фиолетовый" style="--chip-color:#8b5cf6"></button>
+                        <button class="hsl-color-chip" data-hsl-index="7" title="Пурпурный" style="--chip-color:#ec4899"></button>
+                      </div>
+                      <button class="editor-tool-btn btn-mini" id="btn-hsl-reset" title="Сбросить HSL">Сброс</button>
+                    </div>
+                    <div class="hsl-active-label" id="hsl-active-label">Красный</div>
+                    <div class="slider-control hsl-slider-control" data-hsl-axis="h">
+                      <label>Оттенок</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="slider-control hsl-slider-control" data-hsl-axis="s">
+                      <label>Насыщенность</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="slider-control hsl-slider-control" data-hsl-axis="l">
+                      <label>Светлота</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                  </div>
+                </details>
+
+                <!-- Color Grading -->
+                <details class="develop-section">
+                  <summary class="develop-section-header">Цветокоррекция</summary>
+                  <div class="develop-section-body">
+                    <div class="cg-header-row">
+                      <div class="cg-zone-tabs">
+                        <button class="cg-zone-btn active" data-cg-zone="shadows">Тени</button>
+                        <button class="cg-zone-btn" data-cg-zone="midtones">Полутона</button>
+                        <button class="cg-zone-btn" data-cg-zone="highlights">Света</button>
+                      </div>
+                      <button class="editor-tool-btn btn-mini" id="btn-cg-reset" title="Сбросить цветокоррекцию">Сброс</button>
+                    </div>
+                    <div class="cg-swatch-row">
+                      <span id="cg-zone-swatch" class="cg-zone-swatch"></span>
+                      <span id="cg-zone-label" class="cg-zone-label">Тени</span>
+                    </div>
+                    <div class="slider-control cg-slider-control" data-cg-prop="h">
+                      <label>Тон (Hue)</label><input type="range" min="0" max="360" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="slider-control cg-slider-control" data-cg-prop="s">
+                      <label>Насыщенность</label><input type="range" min="0" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="slider-control cg-slider-control" data-cg-prop="balance">
+                      <label>Баланс</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                  </div>
+                </details>
+
+                <!-- Detail & Effects -->
+                <details class="develop-section">
+                  <summary class="develop-section-header">Детали и эффекты</summary>
+                  <div class="develop-section-body">
+                    <div class="slider-control" data-tool="sharpness">
+                      <label>Резкость</label><input type="range" min="0" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="slider-control" data-tool="denoise">
+                      <label>Шумоподавл.</label><input type="range" min="0" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                    <div class="slider-control" data-tool="vignette">
+                      <label>Виньетка</label><input type="range" min="-100" max="100" value="0" /><span class="slider-value">0</span>
+                    </div>
+                  </div>
+                </details>
+
+                <!-- Presets -->
+                <details class="develop-section" open>
+                  <summary class="develop-section-header">Пресеты</summary>
+                  <div class="develop-section-body">
+                    <div class="preset-buttons preset-grid">
+                      <button class="editor-tool-btn preset-btn btn-preset-mini" id="btn-preset-portra" data-preset="portra_warm">Portra Warm</button>
+                      <button class="editor-tool-btn preset-btn btn-preset-mini" id="btn-preset-cinema" data-preset="cinema_teal_orange">Teal &amp; Orange</button>
+                      <button class="editor-tool-btn preset-btn btn-preset-mini" id="btn-preset-moody" data-preset="matte_moody">Matte Moody</button>
+                      <button class="editor-tool-btn preset-btn btn-preset-mini" id="btn-preset-bw" data-preset="crisp_bw">Crisp B&amp;W</button>
+                      <button class="editor-tool-btn preset-btn btn-preset-mini" id="btn-preset-highkey" data-preset="high_key">High-Key</button>
+                      <button class="editor-tool-btn preset-btn btn-preset-mini" id="btn-preset-landscape" data-preset="landscape_punch">Landscape</button>
+                    </div>
+                    <div class="presets-save-container">
+                      <button class="editor-tool-btn btn-secondary btn-sm btn-preset-save" id="btn-save-preset">+ Сохранить пресет</button>
+                      <div id="custom-preset-form" class="custom-preset-form hidden">
+                        <input type="text" id="custom-preset-name-input" class="custom-preset-input" placeholder="Имя пресета..." maxlength="48" autocomplete="off" />
+                        <button class="editor-tool-btn btn-save btn-mini" id="btn-save-preset-confirm">OK</button>
+                        <button class="editor-tool-btn btn-mini" id="btn-save-preset-cancel">✕</button>
+                      </div>
+                      <div id="custom-presets-list" class="custom-presets-list presets-custom-list"></div>
+                    </div>
+                  </div>
+                </details>
+
+                <!-- History -->
+                <details class="develop-section">
+                  <summary class="develop-section-header">История</summary>
+                  <div class="develop-section-body">
+                    <div id="history-list" class="history-list"></div>
+                  </div>
+                </details>
               </div>
             </div>
           </div>
@@ -514,9 +703,12 @@
               <button class="viewer-zoom-btn" id="viewer-zoom-100">100%</button>
               <button class="viewer-zoom-btn" id="viewer-zoom-200">200%</button>
             </div>
+            <button id="viewer-clipping-btn" class="viewer-btn viewer-action-btn" title="Отсечение (J)">J</button>
+            <button id="viewer-edit-btn" class="viewer-btn viewer-action-btn" title="Редактировать (E)">Проявка</button>
             <span id="viewer-counter" class="viewer-counter"></span>
           </div>
           <img id="viewer-image" src="" alt="Viewer" />
+          <canvas id="viewer-clipping-overlay" class="viewer-clipping-overlay hidden"></canvas>
           <video id="viewer-video" class="viewer-video hidden" controls autoplay></video>
           <button id="viewer-prev" class="viewer-nav prev">‹</button>
           <button id="viewer-next" class="viewer-nav next">›</button>
@@ -535,6 +727,10 @@
         <div id="compare-viewer" class="compare-viewer hidden">
           <div class="viewer-toolbar" style="position:absolute; top:0; z-index:10; width:100%; background: transparent;">
             <button id="compare-close" class="viewer-btn">✕</button>
+            <div class="compare-toolbar-actions">
+              <button id="compare-swap-btn" class="viewer-btn viewer-action-btn" title="Поменять стороны (S)">⇄</button>
+              <button id="compare-zoom-reset" class="viewer-btn viewer-action-btn" title="Сбросить масштаб (Ctrl+0)">Fit</button>
+            </div>
           </div>
           <div class="compare-pane" id="compare-left-pane">
             <img id="compare-left-img" class="compare-image" src="" alt="Left" />
@@ -547,6 +743,26 @@
             <div class="compare-info" id="compare-right-info"></div>
             <div class="compare-active-indicator"></div>
           </div>
+        </div>
+
+        <!-- Survey Mode Viewer (N) -->
+        <div id="survey-viewer" class="survey-viewer hidden" role="dialog" aria-label="Режим обзора (Survey)">
+          <div class="survey-header">
+            <div class="survey-title-group">
+              <button type="button" id="survey-close" class="viewer-btn" title="Вернуться в сетку (Esc / G)">✕</button>
+              <span class="survey-title">Режим обзора (Survey)</span>
+              <span id="survey-count" class="survey-count">0 фото</span>
+            </div>
+            <div class="survey-hints">
+              <span><kbd>P</kbd> Выбрать</span>
+              <span><kbd>X</kbd> Отклонить</span>
+              <span><kbd>0-5</kbd> Рейтинг</span>
+              <span><kbd>6-9</kbd> Метка</span>
+              <span><kbd>←</kbd><kbd>→</kbd> Фокус</span>
+              <span><kbd>Esc</kbd> Выход</span>
+            </div>
+          </div>
+          <div id="survey-grid" class="survey-grid"></div>
         </div>
       </div>
 
@@ -605,6 +821,8 @@
         <div class="contextual-actions">
           <button class="contextual-btn" id="btn-keep-best" title="Оставить лучшее">Оставить лучшее</button>
           <button class="contextual-btn" id="btn-compare" title="Сравнить (C)">Сравнить</button>
+          <button class="contextual-btn" id="btn-survey-contextual" title="Обзор 2–6 фото (N)">Обзор</button>
+          <button class="contextual-btn" id="btn-quick-collect" title="Быстрая подборка (B)">Подборка</button>
           <div class="contextual-divider"></div>
           <button class="contextual-btn" id="btn-copy" title="Копировать (Ctrl+C)">Копировать</button>
           <button class="contextual-btn" id="btn-move" title="Переместить (Ctrl+X)">Переместить</button>
@@ -679,7 +897,7 @@
             <path d="M15 55 L30 40 L42 50 L55 32 L65 45 L65 62 Q65 65 62 65 L18 65 Q15 65 15 62 Z" fill="white" opacity="0.85"/>
           </svg>
         </div>
-        <h3>WiPhoto <span id="about-version">v5.1.8</span></h3>
+        <h3>WiPhoto <span id="about-version">v5.2.0</span></h3>
         <p id="about-description">Профессиональный менеджер и редактор фотографий</p>
         <p id="about-copyright">© 2026, Widlily Corporation. Все права защищены.</p>
         <p class="about-tech">Powered by Rust + Tauri</p>
@@ -732,6 +950,30 @@
         <div class="setting-actions">
           <button class="btn btn-secondary" data-close="modal-duplicates">Пропустить</button>
           <button class="btn btn-primary" id="btn-start-dup-search">Начать поиск</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Single Rename Modal -->
+  <div id="modal-single-rename" class="modal hidden">
+    <div class="modal-overlay"></div>
+    <div class="modal-content modal-settings modal-single-rename">
+      <div class="modal-header">
+        <h2>Переименовать файл</h2>
+        <button class="modal-close" data-close="modal-single-rename">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="setting-group">
+          <label for="single-rename-input">Новое имя файла (без расширения)</label>
+          <div class="single-rename-row">
+            <input type="text" id="single-rename-input" autocomplete="off" />
+            <span id="single-rename-ext" class="single-rename-ext"></span>
+          </div>
+        </div>
+        <div class="setting-actions">
+          <button class="btn btn-secondary" data-close="modal-single-rename">Отмена</button>
+          <button class="btn btn-primary" id="btn-confirm-single-rename">Переименовать</button>
         </div>
       </div>
     </div>
@@ -910,8 +1152,13 @@
 
   <!-- Context menu -->
   <div id="context-menu" class="context-menu hidden">
-    <button data-action="edit">✏️ Редактировать</button>
-    <button data-action="view-fullscreen">🖼️ Полноэкранный просмотр</button>
+    <button data-action="view-fullscreen">🖼️ Просмотр (Space)</button>
+    <button data-action="edit">✏️ Редактировать (E)</button>
+    <button data-action="survey">⊞ Обзор выбранных (N)</button>
+    <button data-action="quick-collection">📌 В быструю подборку (B)</button>
+    <div class="context-divider"></div>
+    <button data-action="copy-develop">🎨 Копировать проявку (Ctrl+Shift+C)</button>
+    <button data-action="paste-develop">🖌️ Вставить проявку (Ctrl+Shift+V)</button>
     <div class="context-divider"></div>
     <button data-action="copy">📋 Копировать в...</button>
     <button data-action="move">📦 Переместить в...</button>
@@ -922,9 +1169,15 @@
     <button data-action="rate-3">⭐⭐⭐</button>
     <button data-action="rate-0">Без рейтинга</button>
     <div class="context-divider"></div>
-    <button data-action="flag-pick">✓ Отметить</button>
-    <button data-action="flag-reject">✗ Отклонить</button>
-    <button data-action="flag-none">Снять флаг</button>
+    <button data-action="label-red">🔴 Красная метка (6)</button>
+    <button data-action="label-yellow">🟡 Жёлтая метка (7)</button>
+    <button data-action="label-green">🟢 Зелёная метка (8)</button>
+    <button data-action="label-blue">🔵 Синяя метка (9)</button>
+    <button data-action="label-purple">🟣 Фиолетовая метка</button>
+    <div class="context-divider"></div>
+    <button data-action="flag-pick">✓ Отметить (P)</button>
+    <button data-action="flag-reject">✗ Отклонить (X)</button>
+    <button data-action="flag-none">Снять флаг (U)</button>
     <div class="context-divider"></div>
     <button data-action="find-similar">🔍 Найти похожие</button>
     <button data-action="delete" class="danger">🗑️ Удалить</button>
@@ -952,6 +1205,8 @@
   <script src="js/batch.js"></script>
   <script src="js/trash.js"></script>
   <script src="js/gpu-renderer.js"></script>
+  <script src="js/develop-presets.js"></script>
+  <script src="js/tone-curve.js"></script>
   <script src="js/editor.js"></script>
   <script src="js/sidebar.js"></script>
   <script src="js/welcome.js"></script>

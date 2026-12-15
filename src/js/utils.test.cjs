@@ -135,4 +135,21 @@ describe('Utils Functions tests (AAA Pattern via VM Context)', () => {
       assert.strictEqual(b64Result, `data:image/jpeg;base64,${b64Data}`);
     });
   });
+
+  describe('Utils.resolveMovedSourcePaths', () => {
+    it('should return all source paths when every file moved', () => {
+      const src = ['C:\\src\\a.jpg', 'C:\\src\\b.png'];
+      const moved = ['D:\\dst\\a.jpg', 'D:\\dst\\b_1.png'];
+      assert.deepStrictEqual(Array.from(Utils.resolveMovedSourcePaths(src, moved)), src);
+    });
+
+    it('should match partial and collision-renamed destination paths back to source paths', () => {
+      const src = ['C:\\src\\one.jpg', 'C:\\src\\two.arw', 'C:\\src\\three.jpg'];
+      const moved = ['D:\\dst\\two_2.arw', 'D:\\dst\\three.jpg'];
+      assert.deepStrictEqual(
+        Array.from(Utils.resolveMovedSourcePaths(src, moved)),
+        ['C:\\src\\two.arw', 'C:\\src\\three.jpg']
+      );
+    });
+  });
 });

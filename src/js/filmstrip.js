@@ -1,3 +1,5 @@
+// ═══ Filmstrip Module (Pooled / In-place DOM Updates) ═══
+
 const Filmstrip = (() => {
   let images = [];
   let currentIndex = -1;
@@ -5,6 +7,9 @@ const Filmstrip = (() => {
   let scrollTimeout = null;
   let renderToken = 0;
   let isInitialized = false;
+  let lastImagesSig = '';
+  const nodePoolByIndex = new Map(); // index -> wrapper element
+  const WINDOW_RADIUS = 10;
 
   function init() {
     if (isInitialized) return;
@@ -12,7 +17,6 @@ const Filmstrip = (() => {
     const container = document.getElementById('filmstrip-container');
     if (!container) return;
 
-    // Mouse move logic to unhide (throttled)
     const viewer = document.getElementById('fullscreen-viewer');
     if (viewer) {
       let lastMove = 0;
@@ -36,26 +40,33 @@ const Filmstrip = (() => {
     container.addEventListener('mouseleave', () => {
       startAutoHide();
     });
-    
-    // Support horizontal scroll with wheel
+
     container.addEventListener('wheel', (e) => {
       e.preventDefault();
       container.scrollLeft += e.deltaY;
     }, { passive: false });
 
-    // Event delegation for thumbnail click
     container.addEventListener('click', (e) => {
-      const thumb = e.target.closest('.filmstrip-thumb');
-      if (!thumb) return;
-      const idx = parseInt(thumb.dataset.index, 10);
+      const thumbWrap = e.target.closest('.filmstrip-thumb-wrap');
+      if (!thumbWrap) return;
+      const idx = parseInt(thumbWrap.dataset.index, 10);
       if (!isNaN(idx) && images[idx] && typeof Viewer !== 'undefined') {
-        Viewer.open(images[idx]);
+        if (typeof Viewer.goTo === 'function') {
+          Viewer.goTo(idx);
+        } else {
+          Viewer.open(images[idx]);
+        }
       }
     });
   }
 
+  function getListSignature(imgList) {
+    if (!Array.isArray(imgList) || imgList.length === 0) return '';
+    return `${imgList.length}:${imgList[0]?.path || ''}:${imgList[imgList.length - 1]?.path || ''}`;
+  }
+
   function update(imgList, currentIdx) {
-    images = imgList;
+    images = Array.isArray(imgList) ? imgList : [];
     currentIndex = currentIdx;
     render();
     show();
@@ -88,7 +99,14 @@ const Filmstrip = (() => {
     }, 3000);
   }
 
-  function loadFilmstripThumb(thumb, img, token) {
+  function cleanup() {
+    clearTimeout(hideTimeout);
+    hideTimeout = null;
+    clearTimeout(scrollTimeout);
+    scrollTimeout = null;
+  }
+
+  function loadFilmstripThumb(thumbImg, img, token) {
     const expectedPath = img.path;
     let fallbackAttempted = false;
     let retryThumbAttempted = false;
@@ -100,22 +118,22 @@ const Filmstrip = (() => {
       retryThumbAttempted = true;
       API.getThumbnail(expectedPath)
         .then(thumbPath => {
-          if (token !== renderToken || thumb.dataset.path !== expectedPath) return;
+          if (token !== renderToken || thumbImg.dataset.path !== expectedPath) return;
           if (thumbPath) {
             img.thumbnail = thumbPath;
-            thumb.src = Utils.assetUrl(thumbPath);
+            thumbImg.src = Utils.assetUrl(thumbPath);
           }
         })
         .catch(() => {});
     };
 
-    thumb.onerror = () => {
-      if (token !== renderToken || thumb.dataset.path !== expectedPath) return;
+    thumbImg.onerror = () => {
+      if (token !== renderToken || thumbImg.dataset.path !== expectedPath) return;
       if (!fallbackAttempted && !img.is_raw && !img.is_video && expectedPath) {
         fallbackAttempted = true;
         const directUrl = Utils.assetUrl(expectedPath);
-        if (directUrl && thumb.src !== directUrl) {
-          thumb.src = directUrl;
+        if (directUrl && thumbImg.src !== directUrl) {
+          thumbImg.src = directUrl;
           return;
         }
       }
@@ -127,9 +145,84 @@ const Filmstrip = (() => {
       : (!img.is_raw && !img.is_video ? img.path : '');
 
     if (targetSrc) {
-      thumb.src = Utils.assetUrl(targetSrc);
+      const url = Utils.assetUrl(targetSrc);
+      if (thumbImg.src !== url) thumbImg.src = url;
     } else if (expectedPath) {
       fetchOnDemand();
+    }
+  }
+
+  function createThumbNode(idx, img, token) {
+    const wrap = document.createElement('div');
+    wrap.className = 'filmstrip-thumb-wrap';
+    wrap.dataset.index = String(idx);
+    wrap.dataset.path = img.path || '';
+
+    const thumb = document.createElement('img');
+    thumb.className = 'filmstrip-thumb';
+    thumb.alt = img.filename || '';
+    thumb.dataset.path = img.path || '';
+    loadFilmstripThumb(thumb, img, token);
+
+    const badgeRow = document.createElement('div');
+    badgeRow.className = 'filmstrip-badge-row';
+
+    const ratingSpan = document.createElement('span');
+    ratingSpan.className = 'filmstrip-rating';
+
+    const rightBadges = document.createElement('span');
+    rightBadges.style.display = 'inline-flex';
+    rightBadges.style.alignItems = 'center';
+    rightBadges.style.gap = '2px';
+
+    const flagSpan = document.createElement('span');
+    flagSpan.className = 'filmstrip-flag';
+
+    const labelDot = document.createElement('span');
+    labelDot.className = 'filmstrip-label-dot';
+
+    rightBadges.appendChild(flagSpan);
+    rightBadges.appendChild(labelDot);
+    badgeRow.appendChild(ratingSpan);
+    badgeRow.appendChild(rightBadges);
+
+    wrap.appendChild(thumb);
+    wrap.appendChild(badgeRow);
+    updateNodeBadges(wrap, img, idx === currentIndex);
+    return wrap;
+  }
+
+  function updateNodeBadges(wrap, img, isActive) {
+    wrap.classList.toggle('active', Boolean(isActive));
+
+    const ratingSpan = wrap.querySelector('.filmstrip-rating');
+    if (ratingSpan) {
+      ratingSpan.textContent = img.rating > 0 ? '★'.repeat(img.rating) : '';
+    }
+
+    const flagSpan = wrap.querySelector('.filmstrip-flag');
+    if (flagSpan) {
+      if (img.flag_status === 'picked') {
+        flagSpan.textContent = '✓';
+        flagSpan.className = 'filmstrip-flag picked';
+      } else if (img.flag_status === 'rejected') {
+        flagSpan.textContent = '✕';
+        flagSpan.className = 'filmstrip-flag rejected';
+      } else {
+        flagSpan.textContent = '';
+        flagSpan.className = 'filmstrip-flag';
+      }
+    }
+
+    const labelDot = wrap.querySelector('.filmstrip-label-dot');
+    if (labelDot) {
+      if (img.color_label) {
+        labelDot.className = `filmstrip-label-dot ${img.color_label}`;
+        labelDot.style.display = 'inline-block';
+      } else {
+        labelDot.className = 'filmstrip-label-dot';
+        labelDot.style.display = 'none';
+      }
     }
   }
 
@@ -140,38 +233,65 @@ const Filmstrip = (() => {
     const token = ++renderToken;
     clearTimeout(scrollTimeout);
 
-    container.innerHTML = '';
-    if (images.length === 0) return;
-
-    const start = Math.max(0, currentIndex - 10);
-    const end = Math.min(images.length - 1, currentIndex + 10);
-    const fragment = document.createDocumentFragment();
-
-    for (let i = start; i <= end; i++) {
-      const img = images[i];
-      const thumb = document.createElement('img');
-      thumb.className = `filmstrip-thumb ${i === currentIndex ? 'active' : ''}`;
-      thumb.alt = img.filename || '';
-      thumb.dataset.index = i;
-      thumb.dataset.path = img.path || '';
-      loadFilmstripThumb(thumb, img, token);
-      fragment.appendChild(thumb);
+    if (images.length === 0) {
+      container.textContent = '';
+      nodePoolByIndex.clear();
+      lastImagesSig = '';
+      return;
     }
 
-    container.appendChild(fragment);
+    const sig = getListSignature(images);
+    if (sig !== lastImagesSig) {
+      container.textContent = '';
+      nodePoolByIndex.clear();
+      lastImagesSig = sig;
+    }
 
-    // Auto-scroll to center active thumb
+    const start = Math.max(0, currentIndex - WINDOW_RADIUS);
+    const end = Math.min(images.length - 1, currentIndex + WINDOW_RADIUS);
+
+    // Remove out-of-window nodes without touching in-window loaded <img> nodes
+    for (const [idx, node] of nodePoolByIndex.entries()) {
+      if (idx < start || idx > end || node.dataset.path !== (images[idx]?.path || '')) {
+        node.remove();
+        nodePoolByIndex.delete(idx);
+      }
+    }
+
+    // Ensure all [start..end] nodes exist in order
+    for (let i = start; i <= end; i++) {
+      const img = images[i];
+      let node = nodePoolByIndex.get(i);
+      if (!node) {
+        node = createThumbNode(i, img, token);
+        nodePoolByIndex.set(i, node);
+      } else {
+        updateNodeBadges(node, img, i === currentIndex);
+      }
+
+      // Maintain DOM order incrementally
+      const expectedAtPos = container.children[i - start];
+      if (expectedAtPos !== node) {
+        container.insertBefore(node, expectedAtPos || null);
+      }
+    }
+
     scrollTimeout = setTimeout(() => {
       if (token !== renderToken) return;
-      const activeThumb = container.querySelector('.filmstrip-thumb.active');
-      if (activeThumb) {
+      const activeThumb = nodePoolByIndex.get(currentIndex);
+      if (activeThumb && typeof container.scrollTo === 'function') {
         const centerPos = activeThumb.offsetLeft - (container.offsetWidth / 2) + (activeThumb.offsetWidth / 2);
         container.scrollTo({ left: centerPos, behavior: 'smooth' });
       }
     }, 50);
   }
 
-  return { init, update, toggle };
+  return { init, update, toggle, cleanup };
 })();
 
-window.Filmstrip = Filmstrip;
+if (typeof window !== 'undefined') {
+  window.Filmstrip = Filmstrip;
+}
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = Filmstrip;
+}

@@ -70,6 +70,56 @@ const Shortcuts = (() => {
       return; // Handled by their respective modules
     }
 
+    // ─── Survey Mode Shortcuts ───
+    if (typeof SurveyMode !== 'undefined' && typeof SurveyMode.isOpen === 'function' && SurveyMode.isOpen()) {
+      const lower = e.key.toLowerCase();
+      if (noMod && lower === 'g') {
+        e.preventDefault();
+        SurveyMode.close();
+        App.switchView('gallery');
+        return;
+      }
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        SurveyMode.moveFocus(1);
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        SurveyMode.moveFocus(-1);
+        return;
+      }
+      if (noMod && e.key >= '0' && e.key <= '5') {
+        e.preventDefault();
+        const r = parseInt(e.key, 10);
+        SurveyMode.updateFocusedImage(img => { img.rating = r; });
+        return;
+      }
+      if (noMod && lower === 'p') {
+        e.preventDefault();
+        SurveyMode.updateFocusedImage(img => { img.flag_status = 'picked'; });
+        return;
+      }
+      if (noMod && lower === 'x') {
+        e.preventDefault();
+        SurveyMode.updateFocusedImage(img => { img.flag_status = 'rejected'; });
+        return;
+      }
+      if (noMod && lower === 'u') {
+        e.preventDefault();
+        SurveyMode.updateFocusedImage(img => { img.flag_status = ''; });
+        return;
+      }
+      const surveyColorMap = { '6': 'red', '7': 'yellow', '8': 'green', '9': 'blue' };
+      if (noMod && e.key in surveyColorMap) {
+        e.preventDefault();
+        const c = surveyColorMap[e.key];
+        SurveyMode.updateFocusedImage(img => { img.color_label = img.color_label === c ? '' : c; });
+        return;
+      }
+      return;
+    }
+
     // ─── Gallery / Main View Shortcuts ───
 
     // ─── Gallery Keyboard Navigation & Ergonomics ───
@@ -126,7 +176,7 @@ const Shortcuts = (() => {
     }
 
     // View Switching: G (Gallery), M (Map), T (Timeline)
-    if (!e.ctrlKey && !e.altKey) {
+    if (noMod) {
       if (e.key.toLowerCase() === 'g') {
         e.preventDefault();
         App.switchView('gallery');
@@ -145,10 +195,47 @@ const Shortcuts = (() => {
     }
 
     // C: Compare Mode when 2+ items selected
-    if (e.key.toLowerCase() === 'c' && !e.ctrlKey && !e.altKey) {
+    if (noMod && e.key.toLowerCase() === 'c') {
       if (selected.length >= 2) {
         e.preventDefault();
         document.getElementById('btn-compare')?.click();
+      }
+      return;
+    }
+
+    // N: Survey Mode (2-6 selected photos side-by-side)
+    if (noMod && e.key.toLowerCase() === 'n') {
+      e.preventDefault();
+      if (typeof SurveyMode !== 'undefined') {
+        SurveyMode.open(selected);
+      }
+      return;
+    }
+
+    // B: Quick Collection toggle
+    if (noMod && e.key.toLowerCase() === 'b') {
+      e.preventDefault();
+      if (typeof Gallery.toggleQuickCollection === 'function') {
+        Gallery.toggleQuickCollection();
+      }
+      return;
+    }
+
+    // CapsLock: Auto-Advance toggle
+    if (e.key === 'CapsLock') {
+      if (typeof Gallery.toggleAutoAdvance === 'function') {
+        Gallery.toggleAutoAdvance();
+      }
+      return;
+    }
+
+    // Tab / Shift+Tab: Toggle sidebars / Zen fullscreen chrome
+    if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      if (e.shiftKey) {
+        App.toggleZenMode?.();
+      } else {
+        App.toggleSidebars?.();
       }
       return;
     }
@@ -260,8 +347,8 @@ const Shortcuts = (() => {
       return;
     }
 
-    // F / Enter: Fullscreen
-    if (noMod && (e.key.toLowerCase() === 'f' || e.key === 'Enter')) {
+    // Space / F / Enter: Loupe Fullscreen Viewer
+    if (noMod && (e.key === ' ' || e.key.toLowerCase() === 'f' || e.key === 'Enter')) {
       if (selected.length > 0) {
         e.preventDefault();
         Viewer.open(selected[0]);
@@ -269,67 +356,50 @@ const Shortcuts = (() => {
       return;
     }
 
-    // Space: Toggle Right Sidebar Preview
-    if (noMod && e.key === ' ') {
+    // Ctrl+Backspace: Delete all Rejected photos
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key === 'Backspace') {
       e.preventDefault();
-      const rightSidebar = document.getElementById('right-sidebar');
-      if (rightSidebar) {
-        rightSidebar.classList.toggle('collapsed');
+      if (typeof Gallery.deleteRejected === 'function') {
+        await Gallery.deleteRejected();
       }
       return;
     }
 
-    // Delete: Delete selected
+    // Ctrl+Shift+C / Ctrl+Shift+V: Copy / Paste Develop Settings
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
+      e.preventDefault();
+      await Gallery.copyDevelopSettings?.();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'v') {
+      e.preventDefault();
+      await Gallery.pasteDevelopSettings?.();
+      return;
+    }
+
+    // Delete: Delete selected (delegates to App)
     if (noMod && e.key === 'Delete') {
       if (selected.length > 0) {
         e.preventDefault();
-        const ok = await API.askConfirm(`Удалить ${selected.length} файл(ов) в корзину WiPhoto?`);
-        if (ok) {
-          try {
-            const deleted = await API.deleteFiles(selected.map(i => i.path));
-            Gallery.removeImages(deleted);
-            Sidebar.clearPreview();
-            Utils.toast(`Удалено: ${deleted.length}`, 'success');
-          } catch (err) {
-            Utils.toast(`Ошибка удаления: ${err}`, 'error');
-          }
-        }
+        await App.deleteSelected?.();
       }
       return;
     }
 
-    // Ctrl+C: Copy selected
-    if (e.ctrlKey && e.key.toLowerCase() === 'c') {
+    // Ctrl+C: Copy selected (delegates to App)
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
       if (selected.length > 0) {
         e.preventDefault();
-        try {
-          const dest = await API.openFolderDialog();
-          if (dest) {
-            const count = await API.copyFiles(selected.map(i => i.path), dest);
-            Utils.toast(`Скопировано файлов: ${count}`, 'success');
-          }
-        } catch (err) {
-          Utils.toast(`Ошибка копирования: ${err}`, 'error');
-        }
+        await App.copySelected?.();
       }
       return;
     }
 
-    // Ctrl+X: Move selected
-    if (e.ctrlKey && e.key.toLowerCase() === 'x') {
+    // Ctrl+X: Move selected (delegates to App)
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'x') {
       if (selected.length > 0) {
         e.preventDefault();
-        try {
-          const dest = await API.openFolderDialog();
-          if (dest) {
-            const moved = await API.moveFiles(selected.map(i => i.path), dest);
-            Gallery.removeImages(moved);
-            Sidebar.clearPreview();
-            Utils.toast(`Перемещено файлов: ${moved.length}`, 'success');
-          }
-        } catch (err) {
-          Utils.toast(`Ошибка перемещения: ${err}`, 'error');
-        }
+        await App.moveSelected?.();
       }
       return;
     }
@@ -338,8 +408,7 @@ const Shortcuts = (() => {
     if (noMod && e.key >= '0' && e.key <= '5') {
       if (selected.length > 0) {
         e.preventDefault();
-        Gallery.setRating(parseInt(e.key));
-        Utils.toast(`Установлен рейтинг: ${e.key} звёзд`, 'info');
+        Gallery.setRating(parseInt(e.key, 10));
       }
       return;
     }
@@ -349,7 +418,6 @@ const Shortcuts = (() => {
       if (selected.length > 0) {
         e.preventDefault();
         Gallery.setFlagStatus('picked');
-        Utils.toast('Флаг: Выбранные', 'info');
       }
       return;
     }
@@ -357,7 +425,6 @@ const Shortcuts = (() => {
       if (selected.length > 0) {
         e.preventDefault();
         Gallery.setFlagStatus('rejected');
-        Utils.toast('Флаг: Отклонённые', 'info');
       }
       return;
     }
@@ -365,7 +432,6 @@ const Shortcuts = (() => {
       if (selected.length > 0) {
         e.preventDefault();
         Gallery.setFlagStatus('');
-        Utils.toast('Флаг снят', 'info');
       }
       return;
     }
@@ -383,7 +449,6 @@ const Shortcuts = (() => {
         e.preventDefault();
         const color = colorMap[e.key];
         Gallery.setColorLabel(color);
-        Utils.toast(`Цветовая метка: ${color}`, 'info');
       }
       return;
     }
@@ -424,7 +489,13 @@ const Shortcuts = (() => {
       return;
     }
 
-    // 2. If compare viewer is active, close it
+    // 2. If survey mode is active, close it
+    if (typeof SurveyMode !== 'undefined' && typeof SurveyMode.isOpen === 'function' && SurveyMode.isOpen()) {
+      SurveyMode.close();
+      return;
+    }
+
+    // 3. If compare viewer is active, close it
     const compareViewer = document.getElementById('compare-viewer');
     if (compareViewer && !compareViewer.classList.contains('hidden')) {
       if (typeof CompareMode !== 'undefined') CompareMode.close();

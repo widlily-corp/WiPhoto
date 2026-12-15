@@ -133,6 +133,9 @@ const BatchOps = (() => {
               img.path = newPath;
               img.filename = Utils.getFilename(newPath);
             }
+            if (typeof Gallery.renameSelectedPath === 'function') {
+              Gallery.renameSelectedPath(oldPath, newPath);
+            }
           });
           Gallery.applyFilters();
         } else if (typeof App !== 'undefined' && App.currentFolder) {

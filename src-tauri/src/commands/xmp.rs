@@ -29,30 +29,25 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+fn is_sharing_or_lock_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+    ) || matches!(e.raw_os_error(), Some(32) | Some(33))
+}
+
 fn read_and_parse_xmp_with_retry(path: &Path) -> Result<Option<XmpData>, String> {
     let mut retries = 25;
     let mut delay = Duration::from_millis(2);
-    let mut not_found_count = 0;
 
     loop {
-        if !path.exists() {
-            not_found_count += 1;
-            if not_found_count >= 3 || retries == 0 {
-                return Ok(None);
-            }
-            retries -= 1;
-            thread::sleep(delay);
-            delay = (delay * 2).min(Duration::from_millis(50));
-            continue;
-        }
-
-        not_found_count = 0;
-
         let err_msg = match fs::read_to_string(path) {
             Ok(content) => {
-                let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-                if content.is_empty() && file_size == 0 {
-                    return Ok(None);
+                if content.is_empty() {
+                    let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                    if file_size == 0 {
+                        return Ok(None);
+                    }
                 }
 
                 if let Some(data) = parse_xmp_content(&content) {
@@ -64,14 +59,12 @@ fn read_and_parse_xmp_with_retry(path: &Path) -> Result<Option<XmpData>, String>
             }
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::NotFound {
-                    not_found_count += 1;
-                    if not_found_count >= 3 || retries == 0 {
-                        return Ok(None);
-                    }
-                    format!("File not found: {}", e)
-                } else {
-                    format!("Failed to read existing sidecar file: {}", e)
+                    return Ok(None);
                 }
+                if !is_sharing_or_lock_error(&e) && retries < 22 {
+                    return Err(format!("Failed to read existing sidecar file: {}", e));
+                }
+                format!("Failed to read existing sidecar file: {}", e)
             }
         };
 
@@ -131,6 +124,7 @@ fn format_and_write_xmp(
     flag_status: &str,
     tags: &[String],
     history: &[String],
+    develop_settings: &str,
 ) -> Result<(), String> {
     let tags_xml = if tags.is_empty() {
         String::new()
@@ -158,6 +152,15 @@ fn format_and_write_xmp(
         )
     };
 
+    let develop_attr = if develop_settings.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n      xmlns:wiphoto=\"http://wiphoto.app/ns/1.0/\"\n      wiphoto:DevelopSettings=\"{}\"",
+            xml_escape(develop_settings)
+        )
+    };
+
     let xmp_content = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/">
@@ -168,13 +171,14 @@ fn format_and_write_xmp(
       xmlns:dc="http://purl.org/dc/elements/1.1/"
       xmp:Rating="{rating}"
       xmp:Label="{color_label}"
-      xmp:FlagStatus="{flag_status}">
+      xmp:FlagStatus="{flag_status}"{develop_attr}>
 {tags_xml}{history_xml}    </rdf:Description>
   </rdf:RDF>
 </x:xmpmeta>"#,
         rating = rating,
         color_label = xml_escape(color_label),
         flag_status = xml_escape(flag_status),
+        develop_attr = develop_attr,
         tags_xml = tags_xml,
         history_xml = history_xml,
     );
@@ -203,12 +207,25 @@ pub fn sync_xmp_sidecar(image_path: String, metadata: XmpMetadata) -> Result<(),
     let lock = get_xmp_lock(&xmp_path);
     let _guard = lock.lock();
 
-    let history = if metadata.history.is_empty() {
+    let existing = if metadata.history.is_empty() || metadata.develop_settings.is_empty() {
         read_and_parse_xmp_with_retry(&xmp_path)?
-            .map(|d| d.history)
+    } else {
+        None
+    };
+
+    let history = if metadata.history.is_empty() {
+        existing
+            .as_ref()
+            .map(|d| d.history.clone())
             .unwrap_or_default()
     } else {
         metadata.history
+    };
+
+    let develop_settings = if metadata.develop_settings.is_empty() {
+        existing.map(|d| d.develop_settings).unwrap_or_default()
+    } else {
+        metadata.develop_settings
     };
 
     format_and_write_xmp(
@@ -218,6 +235,7 @@ pub fn sync_xmp_sidecar(image_path: String, metadata: XmpMetadata) -> Result<(),
         &metadata.flag_status,
         &metadata.tags,
         &history,
+        &develop_settings,
     )
 }
 
@@ -241,10 +259,12 @@ pub fn write_xmp_sidecar(
     let lock = get_xmp_lock(&xmp_path);
     let _guard = lock.lock();
 
-    // Read existing history under per-path lock
+    // Read existing history & develop_settings under per-path lock
     let mut history = Vec::new();
+    let mut develop_settings = String::new();
     if let Some(existing) = read_and_parse_xmp_with_retry(&xmp_path)? {
         history = existing.history;
+        develop_settings = existing.develop_settings;
     }
 
     // Append new history entry
@@ -259,6 +279,25 @@ pub fn write_xmp_sidecar(
         &flag_status,
         &tags,
         &history,
+        &develop_settings,
+    )
+}
+
+/// Persist develop_settings JSON in XMP sidecar while preserving rating/label/flag/tags/history
+pub fn write_xmp_develop_settings(path: &str, develop_settings: &str) -> Result<(), String> {
+    let xmp_path = Path::new(path).with_extension("xmp");
+    let lock = get_xmp_lock(&xmp_path);
+    let _guard = lock.lock();
+
+    let existing = read_and_parse_xmp_with_retry(&xmp_path)?.unwrap_or_default();
+    format_and_write_xmp(
+        &xmp_path,
+        existing.rating,
+        &existing.color_label,
+        &existing.flag_status,
+        &existing.tags,
+        &existing.history,
+        develop_settings,
     )
 }
 
@@ -282,19 +321,22 @@ pub async fn write_xmp_sidecar_cmd(
 pub fn parse_xmp_content(content: &str) -> Option<XmpData> {
     let doc = roxmltree::Document::parse(content).ok()?;
 
-    let mut data = XmpData {
-        rating: 0,
-        color_label: String::new(),
-        flag_status: String::new(),
-        tags: vec![],
-        history: vec![],
-    };
+    let mut data = XmpData::default();
+    let mut crs_map = serde_json::Map::new();
 
     for desc_node in doc.descendants().filter(|n| n.has_tag_name("Description")) {
         for attr in desc_node.attributes() {
             match attr.name() {
                 "Rating" if data.rating == 0 => {
-                    data.rating = attr.value().parse().unwrap_or(0);
+                    let parsed_i32: i32 = attr.value().trim().parse().unwrap_or(0);
+                    if parsed_i32 < 0 {
+                        data.rating = 0;
+                        if data.flag_status.is_empty() {
+                            data.flag_status = "rejected".to_string();
+                        }
+                    } else {
+                        data.rating = parsed_i32.clamp(0, 5) as u8;
+                    }
                 }
                 "Label" if data.color_label.is_empty() => {
                     data.color_label = attr.value().to_string();
@@ -302,7 +344,71 @@ pub fn parse_xmp_content(content: &str) -> Option<XmpData> {
                 "FlagStatus" if data.flag_status.is_empty() => {
                     data.flag_status = attr.value().to_string();
                 }
+                "DevelopSettings" if data.develop_settings.is_empty() => {
+                    data.develop_settings = attr.value().to_string();
+                }
+                "Exposure2012" => {
+                    if let Ok(v) = attr.value().trim().parse::<f64>() {
+                        crs_map.insert("exposure".to_string(), serde_json::json!(v * 20.0));
+                    }
+                }
+                "Contrast2012" => {
+                    if let Ok(v) = attr.value().trim().parse::<f64>() {
+                        crs_map.insert("contrast".to_string(), serde_json::json!(v));
+                    }
+                }
+                "Highlights2012" => {
+                    if let Ok(v) = attr.value().trim().parse::<f64>() {
+                        crs_map.insert("highlights".to_string(), serde_json::json!(v));
+                    }
+                }
+                "Shadows2012" => {
+                    if let Ok(v) = attr.value().trim().parse::<f64>() {
+                        crs_map.insert("shadows".to_string(), serde_json::json!(v));
+                    }
+                }
+                "Whites2012" => {
+                    if let Ok(v) = attr.value().trim().parse::<f64>() {
+                        crs_map.insert("whites".to_string(), serde_json::json!(v));
+                    }
+                }
+                "Blacks2012" => {
+                    if let Ok(v) = attr.value().trim().parse::<f64>() {
+                        crs_map.insert("blacks".to_string(), serde_json::json!(v));
+                    }
+                }
+                "Clarity2012" => {
+                    if let Ok(v) = attr.value().trim().parse::<f64>() {
+                        crs_map.insert("clarity".to_string(), serde_json::json!(v));
+                    }
+                }
+                "Dehaze" => {
+                    if let Ok(v) = attr.value().trim().parse::<f64>() {
+                        crs_map.insert("dehaze".to_string(), serde_json::json!(v));
+                    }
+                }
+                "Vibrance" => {
+                    if let Ok(v) = attr.value().trim().parse::<f64>() {
+                        crs_map.insert("vibrance".to_string(), serde_json::json!(v));
+                    }
+                }
+                "Saturation" => {
+                    if let Ok(v) = attr.value().trim().parse::<f64>() {
+                        crs_map.insert("saturation".to_string(), serde_json::json!(v));
+                    }
+                }
                 _ => {}
+            }
+        }
+
+        if data.develop_settings.is_empty() {
+            if let Some(ds_node) = desc_node
+                .descendants()
+                .find(|n| n.has_tag_name("DevelopSettings"))
+            {
+                if let Some(txt) = ds_node.text() {
+                    data.develop_settings = txt.trim().to_string();
+                }
             }
         }
 
@@ -361,6 +467,10 @@ pub fn parse_xmp_content(content: &str) -> Option<XmpData> {
                 }
             }
         }
+    }
+
+    if data.develop_settings.is_empty() && !crs_map.is_empty() {
+        data.develop_settings = serde_json::Value::Object(crs_map).to_string();
     }
 
     Some(data)
@@ -542,6 +652,7 @@ mod tests {
             flag_status: "picked".to_string(),
             tags: vec!["Nature".to_string()],
             history: vec!["Contract sync test".to_string()],
+            develop_settings: String::new(),
         };
 
         let res = sync_xmp_sidecar(img_path.clone(), metadata);
@@ -592,5 +703,46 @@ mod tests {
         }
 
         let _ = fs::remove_file(&sidecar_path);
+    }
+
+    #[test]
+    fn test_xmp_develop_settings_roundtrip_and_fast_not_found() {
+        let temp_dir = std::env::temp_dir();
+        let missing = temp_dir.join(format!("missing_{}.jpg", uuid::Uuid::new_v4()));
+        let start = std::time::Instant::now();
+        let res = read_xmp_sidecar(missing.to_string_lossy().to_string()).unwrap();
+        assert!(res.is_none());
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(50),
+            "Missing XMP should not sleep"
+        );
+
+        let img_path = temp_dir
+            .join(format!("dev_xmp_{}.jpg", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .to_string();
+        let sidecar = std::path::Path::new(&img_path).with_extension("xmp");
+
+        write_xmp_sidecar(
+            img_path.clone(),
+            4,
+            "blue".to_string(),
+            "picked".to_string(),
+            vec!["Landscape".to_string()],
+            None,
+        )
+        .unwrap();
+
+        let dev_json = r#"{"exposure":30,"tone_curve":{"rgb":[[0,0],[255,255]]}}"#;
+        write_xmp_develop_settings(&img_path, dev_json).unwrap();
+
+        let parsed = read_xmp_sidecar(img_path).unwrap().unwrap();
+        assert_eq!(parsed.rating, 4);
+        assert_eq!(parsed.color_label, "blue");
+        assert_eq!(parsed.flag_status, "picked");
+        assert_eq!(parsed.tags, vec!["Landscape"]);
+        assert_eq!(parsed.develop_settings, dev_json);
+
+        let _ = fs::remove_file(&sidecar);
     }
 }

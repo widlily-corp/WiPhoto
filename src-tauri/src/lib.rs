@@ -51,10 +51,88 @@ impl log::Log for FileAndConsoleLogger {
     }
 }
 
+use parking_lot::RwLock;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Component;
-use std::sync::Mutex;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+static REGISTERED_SCANNED_ROOTS: once_cell::sync::Lazy<Arc<RwLock<Vec<PathBuf>>>> =
+    once_cell::sync::Lazy::new(|| Arc::new(RwLock::new(Vec::new())));
+
+/// Shared application state holding registered scanned folder roots
+#[derive(Clone)]
+pub struct AppState {
+    pub scanned_roots: Arc<RwLock<Vec<PathBuf>>>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            scanned_roots: Arc::clone(&REGISTERED_SCANNED_ROOTS),
+        }
+    }
+}
+
+/// Register a scanned folder root so `asset://` can serve media inside it
+pub fn register_scanned_root(root: &Path) {
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut roots = REGISTERED_SCANNED_ROOTS.write();
+    if !roots.iter().any(|r| r == &canonical) {
+        roots.push(canonical);
+    }
+}
+
+fn wiphoto_home_dir_canonical() -> Option<PathBuf> {
+    let home = dirs::home_dir()?.join(".wiphoto");
+    std::fs::canonicalize(&home).ok().or(Some(home))
+}
+
+fn is_path_within_roots(
+    candidate: &Path,
+    roots: &[PathBuf],
+    wiphoto_dir: Option<&Path>,
+    custom_thumb_dir: Option<&Path>,
+    allow_temp_dir: bool,
+) -> bool {
+    if let Some(wp) = wiphoto_dir {
+        if candidate.starts_with(wp) {
+            return true;
+        }
+    }
+    if let Some(td) = custom_thumb_dir {
+        if candidate.starts_with(td) {
+            return true;
+        }
+    }
+    if allow_temp_dir {
+        let temp = std::env::temp_dir();
+        let temp_canon = std::fs::canonicalize(&temp).unwrap_or(temp);
+        if candidate.starts_with(&temp_canon) {
+            return true;
+        }
+    }
+    roots.iter().any(|r| candidate.starts_with(r))
+}
+
+fn is_path_allowed_for_asset_protocol(candidate: &Path) -> bool {
+    let wp = wiphoto_home_dir_canonical();
+    let settings = commands::settings::load_settings();
+    let custom_thumb = if settings.thumbnail_cache_path.trim().is_empty() {
+        None
+    } else {
+        let p = PathBuf::from(settings.thumbnail_cache_path.trim());
+        Some(std::fs::canonicalize(&p).unwrap_or(p))
+    };
+    let roots = REGISTERED_SCANNED_ROOTS.read();
+    is_path_within_roots(
+        candidate,
+        &roots,
+        wp.as_deref(),
+        custom_thumb.as_deref(),
+        cfg!(test),
+    )
+}
 
 const MAX_LOG_SIZE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
@@ -166,8 +244,30 @@ pub fn handle_asset_custom_protocol(
         return asset_error_response(403, b"Forbidden");
     }
 
+    let canonical_path = match std::fs::canonicalize(file_path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Check parent directory against allowlist before returning 404 to prevent path probing
+            if let Some(parent_canon) = file_path
+                .parent()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+            {
+                if !is_path_allowed_for_asset_protocol(&parent_canon) {
+                    return asset_error_response(403, b"Forbidden");
+                }
+                return asset_error_response(404, b"Not Found");
+            }
+            return asset_error_response(403, b"Forbidden");
+        }
+        Err(_) => return asset_error_response(403, b"Forbidden"),
+    };
+
+    if !is_path_allowed_for_asset_protocol(&canonical_path) {
+        return asset_error_response(403, b"Forbidden");
+    }
+
     // Single open + metadata syscall instead of exists() + is_file() + metadata() + read()
-    let mut file = match std::fs::File::open(file_path) {
+    let mut file = match std::fs::File::open(&canonical_path) {
         Ok(f) => f,
         Err(_) => return asset_error_response(404, b"Not Found"),
     };
@@ -368,6 +468,7 @@ pub fn run() {
     });
 
     tauri::Builder::default()
+        .manage(AppState::default())
         .register_uri_scheme_protocol("asset", |_ctx, req| handle_asset_custom_protocol(req))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -388,6 +489,7 @@ pub fn run() {
             metadata::read_exif_cmd,
             metadata::update_photo_metadata_cmd,
             metadata::get_geotagged_photos_cmd,
+            metadata::get_metadata_facets_cmd,
             // File operations
             file_ops::delete_files_cmd,
             file_ops::copy_files_cmd,
@@ -415,11 +517,14 @@ pub fn run() {
             editor::save_cropped_edited_image,
             editor::get_histogram_cmd,
             editor::get_color_palette_cmd,
+            editor::save_develop_settings_cmd,
+            editor::get_develop_settings_cmd,
+            editor::batch_apply_develop_settings_cmd,
             // Export
             export::export_files,
             export::batch_export_advanced,
             // Settings
-            settings::load_settings,
+            settings::load_settings_cmd,
             settings::save_settings_cmd,
             settings::get_app_version,
             settings::get_app_info,
@@ -507,5 +612,36 @@ mod tests {
         assert_eq!(handle_asset_custom_protocol(bad_range_req).status(), 416);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_is_path_within_roots_restricts_unregistered_paths() {
+        let root = PathBuf::from("C:/Photos/Trip");
+        let wiphoto = PathBuf::from("C:/Users/Test/.wiphoto");
+        let inside_root = PathBuf::from("C:/Photos/Trip/2026/img.jpg");
+        let inside_wiphoto = PathBuf::from("C:/Users/Test/.wiphoto/cache/thumbnails/abc.jpg");
+        let outside = PathBuf::from("C:/Windows/System32/drivers/etc/hosts");
+
+        assert!(is_path_within_roots(
+            &inside_root,
+            std::slice::from_ref(&root),
+            Some(&wiphoto),
+            None,
+            false
+        ));
+        assert!(is_path_within_roots(
+            &inside_wiphoto,
+            std::slice::from_ref(&root),
+            Some(&wiphoto),
+            None,
+            false
+        ));
+        assert!(!is_path_within_roots(
+            &outside,
+            &[root],
+            Some(&wiphoto),
+            None,
+            false
+        ));
     }
 }

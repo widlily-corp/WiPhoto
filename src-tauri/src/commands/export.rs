@@ -195,6 +195,130 @@ pub fn strip_exif_from_jpeg_file(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Extract APP1 (EXIF/XMP) and APP2 (ICC) segments from a JPEG byte slice
+pub fn extract_jpeg_app1_app2_segments(data: &[u8]) -> Vec<u8> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return Vec::new();
+    }
+    let mut segments = Vec::new();
+    let mut i = 2;
+    while i < data.len() {
+        if data[i] != 0xFF {
+            break;
+        }
+        if i + 1 >= data.len() {
+            break;
+        }
+        let marker = data[i + 1];
+
+        // Start of Scan (0xDA) or End of Image (0xD9): metadata headers are finished
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        // Standalone markers without payload length
+        if marker == 0xD8 || marker == 0x00 || (0xD0..=0xD7).contains(&marker) {
+            i += 2;
+            continue;
+        }
+        if i + 3 >= data.len() {
+            break;
+        }
+        let length = ((data[i + 2] as usize) << 8) | (data[i + 3] as usize);
+        if length < 2 {
+            break;
+        }
+        let next_i = i + 2 + length;
+        if next_i > data.len() {
+            break;
+        }
+        if marker == 0xE1 || marker == 0xE2 {
+            let mut seg = data[i..next_i].to_vec();
+            if marker == 0xE1 {
+                reset_exif_orientation_in_app1(&mut seg);
+            }
+            segments.extend_from_slice(&seg);
+        }
+        i = next_i;
+    }
+    segments
+}
+
+/// Reset TIFF IFD0 Orientation tag (0x0112) to 1 inside an APP1 Exif segment so already-upright pixels don't double-rotate
+fn reset_exif_orientation_in_app1(seg: &mut [u8]) {
+    // seg layout: [0xFF, 0xE1, len_hi, len_lo, 'E','x','i','f',0,0, TIFF...]
+    if seg.len() < 18 || &seg[4..10] != b"Exif\x00\x00" {
+        return;
+    }
+    let tiff = &mut seg[10..];
+    if tiff.len() < 8 {
+        return;
+    }
+    let big_endian = match &tiff[0..2] {
+        b"MM" => true,
+        b"II" => false,
+        _ => return,
+    };
+    let read_u16 = |b: &[u8]| -> u16 {
+        if big_endian {
+            u16::from_be_bytes([b[0], b[1]])
+        } else {
+            u16::from_le_bytes([b[0], b[1]])
+        }
+    };
+    let read_u32 = |b: &[u8]| -> u32 {
+        if big_endian {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        }
+    };
+    if read_u16(&tiff[2..4]) != 42 {
+        return;
+    }
+    let ifd0_offset = read_u32(&tiff[4..8]) as usize;
+    if ifd0_offset + 2 > tiff.len() {
+        return;
+    }
+    let count = read_u16(&tiff[ifd0_offset..ifd0_offset + 2]) as usize;
+    let entries_start = ifd0_offset + 2;
+    for idx in 0..count {
+        let entry = entries_start + idx * 12;
+        if entry + 12 > tiff.len() {
+            break;
+        }
+        let tag = read_u16(&tiff[entry..entry + 2]);
+        let typ = read_u16(&tiff[entry + 2..entry + 4]);
+        let cnt = read_u32(&tiff[entry + 4..entry + 8]);
+        if tag == 0x0112 && typ == 3 && cnt == 1 {
+            let cur = read_u16(&tiff[entry + 8..entry + 10]);
+            if cur != 1 {
+                let one = if big_endian {
+                    1u16.to_be_bytes()
+                } else {
+                    1u16.to_le_bytes()
+                };
+                tiff[entry + 8] = one[0];
+                tiff[entry + 9] = one[1];
+            }
+            break;
+        }
+    }
+}
+
+/// Inject extracted APP1/APP2 segments immediately after JPEG SOI (0xFF 0xD8)
+pub fn inject_jpeg_segments(jpeg_bytes: &[u8], segments: &[u8]) -> Vec<u8> {
+    if segments.is_empty() || jpeg_bytes.len() < 2 || jpeg_bytes[0] != 0xFF || jpeg_bytes[1] != 0xD8
+    {
+        return jpeg_bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(jpeg_bytes.len() + segments.len());
+    out.push(0xFF);
+    out.push(0xD8);
+    out.extend_from_slice(segments);
+    out.extend_from_slice(&jpeg_bytes[2..]);
+    out
+}
+
 /// Strip APP1 EXIF markers (0xFF 0xE1) from JPEG bytes
 pub fn strip_exif_from_jpeg_bytes(data: &[u8]) -> Vec<u8> {
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
@@ -338,26 +462,64 @@ fn assign_unique_output_paths(
     plan
 }
 
-fn encode_image_to_path(
+fn write_bytes_atomic(out_path: &Path, bytes: &[u8]) -> bool {
+    let ext = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("bin");
+    let tmp_path = out_path.with_extension(format!("{}.{}.tmp", ext, uuid::Uuid::new_v4()));
+    if fs::write(&tmp_path, bytes).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    if atomic_replace_file(&tmp_path, out_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    true
+}
+
+fn encode_image_to_path_with_metadata(
     image: &DynamicImage,
+    src_path: &Path,
     out_path: &Path,
     out_ext: &str,
     quality: Option<u8>,
+    strip_exif: bool,
 ) -> bool {
-    match out_ext {
+    let tmp_path = out_path.with_extension(format!("{}.{}.tmp", out_ext, uuid::Uuid::new_v4()));
+    let encoded_ok = match out_ext {
         "jpg" | "jpeg" => {
             let q = quality.unwrap_or(95);
-            if let Ok(file) = fs::File::create(out_path) {
-                let writer = BufWriter::new(file);
-                let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(writer, q);
-                image.write_with_encoder(encoder).is_ok()
-            } else {
-                false
+            let mut jpeg_buf = Vec::new();
+            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_buf, q);
+            if image.write_with_encoder(encoder).is_err() {
+                return false;
             }
+            let final_bytes = if !strip_exif {
+                let src_ext = src_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_lowercase())
+                    .unwrap_or_default();
+                if matches!(src_ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif") {
+                    if let Ok(src_bytes) = fs::read(src_path) {
+                        let segments = extract_jpeg_app1_app2_segments(&src_bytes);
+                        inject_jpeg_segments(&jpeg_buf, &segments)
+                    } else {
+                        jpeg_buf
+                    }
+                } else {
+                    jpeg_buf
+                }
+            } else {
+                jpeg_buf
+            };
+            return write_bytes_atomic(out_path, &final_bytes);
         }
         "avif" => {
             let q = quality.unwrap_or(80);
-            if let Ok(file) = fs::File::create(out_path) {
+            if let Ok(file) = fs::File::create(&tmp_path) {
                 let writer = BufWriter::new(file);
                 let encoder =
                     image::codecs::avif::AvifEncoder::new_with_speed_quality(writer, 4, q);
@@ -368,12 +530,23 @@ fn encode_image_to_path(
         }
         _ => {
             if let Some(fmt) = image::ImageFormat::from_extension(out_ext) {
-                image.save_with_format(out_path, fmt).is_ok()
+                image.save_with_format(&tmp_path, fmt).is_ok()
             } else {
-                image.save(out_path).is_ok()
+                image.save(&tmp_path).is_ok()
             }
         }
+    };
+
+    if !encoded_ok {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
     }
+
+    if atomic_replace_file(&tmp_path, out_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    true
 }
 
 /// Batch export files to destination folder with format conversion, resizing, watermarking, and EXIF stripping
@@ -410,7 +583,13 @@ pub async fn export_files(
                 .map(|e| e.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
             if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
-                if fs::copy(src_path, out_path).is_ok() {
+                let tmp_vid =
+                    out_path.with_extension(format!("{}.{}.tmp", out_ext, uuid::Uuid::new_v4()));
+                let copied = fs::copy(src_path, &tmp_vid).is_ok()
+                    && atomic_replace_file(&tmp_vid, out_path).is_ok();
+                if !copied {
+                    let _ = fs::remove_file(&tmp_vid);
+                } else {
                     count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 return;
@@ -429,9 +608,14 @@ pub async fn export_files(
                     }
                 }
 
-                // JpegEncoder emits a fresh JPEG without APP1 EXIF segments,
-                // so no post-encode strip_exif_from_jpeg_file pass is needed.
-                if encode_image_to_path(&image, out_path, out_ext, quality) {
+                if encode_image_to_path_with_metadata(
+                    &image,
+                    src_path,
+                    out_path,
+                    out_ext,
+                    quality,
+                    should_strip_exif,
+                ) {
                     count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
                     if !should_strip_exif && format == "original" {
@@ -477,7 +661,7 @@ pub async fn batch_export_advanced(
     preset: String,
     watermark_text: Option<String>,
 ) -> Result<ExportSummary, String> {
-    let (max_dim, quality, format, _strip_exif) = match preset.as_str() {
+    let (max_dim, quality, format, strip_exif) = match preset.as_str() {
         "web" => (1920, 85, "jpg", true),
         "print" => (4000, 95, "jpg", false),
         "social" => (1080, 80, "jpg", true),
@@ -519,7 +703,14 @@ pub async fn batch_export_advanced(
                     }
                 }
 
-                if encode_image_to_path(&image, out_path, out_ext, Some(quality)) {
+                if encode_image_to_path_with_metadata(
+                    &image,
+                    src_path,
+                    out_path,
+                    out_ext,
+                    Some(quality),
+                    strip_exif,
+                ) {
                     exported_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if let Ok(meta) = fs::metadata(out_path) {
                         total_bytes.fetch_add(meta.len(), std::sync::atomic::Ordering::SeqCst);
@@ -676,5 +867,78 @@ mod tests {
         assert_eq!(quality, 85);
         assert_eq!(format, "jpg");
         assert!(strip_exif);
+    }
+
+    #[tokio::test]
+    async fn test_export_preserves_app1_app2_when_strip_exif_false() {
+        let dir = std::env::temp_dir().join(format!("export_preserve_{}", uuid::Uuid::new_v4()));
+        let src_dir = dir.join("src");
+        let dest_keep = dir.join("keep");
+        let dest_strip = dir.join("strip");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dest_keep).unwrap();
+        fs::create_dir_all(&dest_strip).unwrap();
+
+        let img = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            32,
+            32,
+            image::Rgb([100, 150, 200]),
+        ));
+        let mut raw_jpg = Vec::new();
+        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut raw_jpg, 90);
+        img.write_with_encoder(encoder).unwrap();
+
+        // Inject APP1 (EXIF) + APP2 (ICC)
+        let mut with_meta = Vec::new();
+        with_meta.extend_from_slice(&raw_jpg[..2]);
+        let app1 = b"Exif\x00\x00TestExifPayload";
+        let len1 = (app1.len() + 2) as u16;
+        with_meta.extend_from_slice(&[0xFF, 0xE1, (len1 >> 8) as u8, len1 as u8]);
+        with_meta.extend_from_slice(app1);
+        let app2 = b"ICC_PROFILE\x00TestICC";
+        let len2 = (app2.len() + 2) as u16;
+        with_meta.extend_from_slice(&[0xFF, 0xE2, (len2 >> 8) as u8, len2 as u8]);
+        with_meta.extend_from_slice(app2);
+        with_meta.extend_from_slice(&raw_jpg[2..]);
+
+        let src_path = src_dir.join("photo.jpg");
+        fs::write(&src_path, &with_meta).unwrap();
+
+        let kept_count = export_files(
+            vec![src_path.to_string_lossy().to_string()],
+            dest_keep.to_string_lossy().to_string(),
+            "jpeg".to_string(),
+            Some(90),
+            None,
+            None,
+            None,
+            Some(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept_count, 1);
+
+        let keep_bytes = fs::read(dest_keep.join("photo.jpg")).unwrap();
+        assert!(keep_bytes.windows(2).any(|w| w == [0xFF, 0xE1]));
+        assert!(keep_bytes.windows(2).any(|w| w == [0xFF, 0xE2]));
+
+        let stripped_count = export_files(
+            vec![src_path.to_string_lossy().to_string()],
+            dest_strip.to_string_lossy().to_string(),
+            "jpeg".to_string(),
+            Some(90),
+            None,
+            None,
+            None,
+            Some(true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stripped_count, 1);
+
+        let strip_bytes = fs::read(dest_strip.join("photo.jpg")).unwrap();
+        assert!(!strip_bytes.windows(2).any(|w| w == [0xFF, 0xE1]));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

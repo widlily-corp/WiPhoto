@@ -28,14 +28,12 @@ const Slideshow = (() => {
       stop();
     }
 
-    // Gather non-video images from current gallery view
     images = Gallery.getFilteredImages().filter(img => !img.is_video);
     if (images.length === 0) {
       Utils.toast('Нет изображений для слайдшоу', 'warning');
       return;
     }
 
-    // Reset index and determine start index based on selection
     currentIndex = -1;
     const selected = Gallery.getSelectedImages().filter(img => !img.is_video);
     if (selected.length > 0) {
@@ -45,19 +43,13 @@ const Slideshow = (() => {
       currentIndex = 0;
     }
 
-    // Show overlay
     isActive = true;
     overlay()?.classList.remove('hidden');
     isPlaying = true;
     updatePauseButton();
 
-    // Display first image
     showSlide();
 
-    // Start timer
-    startTimer();
-
-    // Add local key listener
     window.addEventListener('keydown', handleSlideshowKeys);
   }
 
@@ -70,7 +62,6 @@ const Slideshow = (() => {
     const img = imageEl();
     if (img) img.removeAttribute('src');
 
-    // Clean up key listeners
     window.removeEventListener('keydown', handleSlideshowKeys);
   }
 
@@ -78,8 +69,7 @@ const Slideshow = (() => {
     isPlaying = !isPlaying;
     updatePauseButton();
     if (isPlaying) {
-      startTimer();
-      next(); // Advance immediately when resuming
+      next();
     } else {
       stopTimer();
     }
@@ -87,26 +77,33 @@ const Slideshow = (() => {
 
   function next() {
     if (images.length === 0) return;
+    stopTimer();
     currentIndex = (currentIndex + 1) % images.length;
     showSlide();
-    if (isPlaying) resetTimer();
   }
 
   function prev() {
     if (images.length === 0) return;
+    stopTimer();
     currentIndex = (currentIndex - 1 + images.length) % images.length;
     showSlide();
-    if (isPlaying) resetTimer();
+  }
+
+  function scheduleNextSlide(reqId) {
+    stopTimer();
+    if (isPlaying && isActive && reqId === slideRequestId) {
+      timerId = setTimeout(next, slideInterval);
+    }
   }
 
   async function showSlide() {
     if (!isActive || currentIndex < 0 || currentIndex >= images.length) return;
     const reqId = ++slideRequestId;
+    stopTimer();
     const imgInfo = images[currentIndex];
     const img = imageEl();
     if (!img) return;
 
-    // Crossfade effect (fade out, update source, fade in)
     img.style.opacity = '0';
 
     try {
@@ -114,42 +111,35 @@ const Slideshow = (() => {
       if (!isActive || reqId !== slideRequestId) return;
       const src = Utils.assetUrl(fullPath);
 
-      // Update image source once loaded
       const tempImg = new Image();
       tempImg.onload = () => {
         if (!isActive || reqId !== slideRequestId) return;
         img.src = src;
         img.style.opacity = '1';
+        scheduleNextSlide(reqId);
       };
       tempImg.onerror = () => {
         if (!isActive || reqId !== slideRequestId) return;
         Logger.error('Slideshow', `Failed to decode slide at ${imgInfo.path}`);
         img.removeAttribute('src');
         img.style.opacity = '0.3';
+        scheduleNextSlide(reqId);
       };
       tempImg.src = src;
     } catch (err) {
       if (!isActive || reqId !== slideRequestId) return;
       Logger.error('Slideshow', `Failed to load slide at ${imgInfo.path}`, err);
       img.removeAttribute('src');
-      img.style.opacity = '0.3'; // Dimmed fallback
+      img.style.opacity = '0.3';
+      scheduleNextSlide(reqId);
     }
-  }
-
-  function startTimer() {
-    stopTimer();
-    timerId = setInterval(next, slideInterval);
   }
 
   function stopTimer() {
     if (timerId) {
-      clearInterval(timerId);
+      clearTimeout(timerId);
       timerId = null;
     }
-  }
-
-  function resetTimer() {
-    startTimer();
   }
 
   function updatePauseButton() {
@@ -187,4 +177,9 @@ const Slideshow = (() => {
   return { init, start, stop };
 })();
 
-window.Slideshow = Slideshow;
+if (typeof window !== 'undefined') {
+  window.Slideshow = Slideshow;
+}
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = Slideshow;
+}

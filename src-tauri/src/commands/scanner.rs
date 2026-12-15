@@ -108,126 +108,276 @@ fn collect_files(root: &str, recursive: bool) -> Vec<PathBuf> {
     files
 }
 
-/// Generate a thumbnail file path (Zero-Copy, keyed by path+mtime+size)
-fn generate_thumbnail(path: &Path, cache_dir: &Path) -> Option<String> {
+fn apply_orientation_value(img: image::DynamicImage, orientation: u32) -> image::DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
+fn decode_image_with_known_orientation(
+    path: &Path,
+    orientation: u32,
+) -> Option<image::DynamicImage> {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    if ext == "jxl" {
+        super::export::load_jxl(path)
+    } else if image_info::RAW_EXTENSIONS.contains(&ext.as_str()) {
+        super::raw_utils::extract_embedded_jpeg_fast(path)
+            .and_then(|bytes| image::load_from_memory(&bytes).ok())
+            .map(|img| apply_orientation_value(img, orientation))
+    } else {
+        image::open(path)
+            .ok()
+            .map(|img| apply_orientation_value(img, orientation))
+    }
+}
+
+/// Generate a thumbnail file path (Zero-Copy, keyed by path+mtime+size) using pre-fetched metadata
+fn generate_thumbnail_with_meta(
+    path: &Path,
+    cache_dir: &Path,
+    mtime: u64,
+    file_size: u64,
+    orientation: u32,
+) -> (Option<String>, Option<(u32, u32)>) {
     let path_str = path.to_string_lossy().to_string();
     if let Some(cached) = super::thumbnails::get_cached_thumbnail_path(&path_str) {
-        return Some(cached);
+        return (Some(cached), None);
     }
 
-    let (mtime, file_size) = super::thumbnails::get_file_mtime_and_size(path);
     let hash = super::thumbnails::versioned_path_hash(&path_str, mtime, file_size, None);
     let cache_file = cache_dir.join(format!("{}.jpg", hash));
 
-    if cache_file.exists() {
+    if fs::metadata(&cache_file).is_ok_and(|m| m.is_file() && m.len() > 0) {
         let cache_file_str = cache_file.to_string_lossy().to_string();
-        super::thumbnails::update_in_memory_thumbnail_cache(path_str, cache_file_str.clone());
-        return Some(cache_file_str);
+        super::thumbnails::update_in_memory_thumbnail_cache_with_meta(
+            path_str,
+            cache_file_str.clone(),
+            mtime,
+            file_size,
+        );
+        return (Some(cache_file_str), None);
     }
 
-    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    let Some(ext) = path.extension().map(|e| e.to_string_lossy().to_lowercase()) else {
+        return (None, None);
+    };
 
     if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
         let res = super::thumbnails::generate_video_placeholder(cache_dir, &hash);
         if let Some(ref thumb_path) = res {
-            super::thumbnails::update_in_memory_thumbnail_cache(path_str, thumb_path.clone());
+            super::thumbnails::update_in_memory_thumbnail_cache_with_meta(
+                path_str,
+                thumb_path.clone(),
+                mtime,
+                file_size,
+            );
         }
-        return res;
+        return (res, None);
     }
 
-    let img = super::export::decode_image_for_processing(path)?;
+    let Some(img) = decode_image_with_known_orientation(path, orientation) else {
+        return (None, None);
+    };
+    let dims = image::GenericImageView::dimensions(&img);
     let thumb = img.resize(THUMBNAIL_SIZE, THUMBNAIL_SIZE, FilterType::Triangle);
 
-    let _ = fs::create_dir_all(cache_dir);
-    if let Err(e) = thumb.save_with_format(&cache_file, image::ImageFormat::Jpeg) {
+    if let Err(e) =
+        super::thumbnails::save_image_atomic(&thumb, &cache_file, image::ImageFormat::Jpeg)
+    {
         log::warn!("Failed to save thumbnail {:?}: {}", cache_file, e);
-        return None;
+        return (None, Some(dims));
     }
 
     let cache_file_str = cache_file.to_string_lossy().to_string();
-    super::thumbnails::update_in_memory_thumbnail_cache(path_str, cache_file_str.clone());
-    Some(cache_file_str)
+    super::thumbnails::update_in_memory_thumbnail_cache_with_meta(
+        path_str,
+        cache_file_str.clone(),
+        mtime,
+        file_size,
+    );
+    (Some(cache_file_str), Some(dims))
+}
+
+fn generate_thumbnail(path: &Path, cache_dir: &Path) -> Option<String> {
+    let (mtime, file_size) = super::thumbnails::get_file_mtime_and_size(path);
+    let orientation = fs::File::open(path)
+        .ok()
+        .and_then(|f| {
+            let mut br = std::io::BufReader::new(f);
+            exif::Reader::new().read_from_container(&mut br).ok()
+        })
+        .and_then(|ex| {
+            ex.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+                .and_then(|f| f.value.get_uint(0))
+        })
+        .unwrap_or(1);
+    generate_thumbnail_with_meta(path, cache_dir, mtime, file_size, orientation).0
+}
+
+fn extract_rational_f64(field: &exif::Field) -> Option<f64> {
+    match &field.value {
+        exif::Value::Rational(rats) if !rats.is_empty() => {
+            let val = rats[0].to_f64();
+            if val.is_finite() && val > 0.0 {
+                Some(val)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Process a single image file into ImageInfo
-fn process_single_file(path: &Path, cache_dir: &Path) -> Option<ImageInfo> {
+fn process_single_file(path: &Path, cache_dir: &Path, effective_mtime: u64) -> Option<ImageInfo> {
     let mut info = ImageInfo::new(&path.to_string_lossy());
 
-    if let Ok(meta) = fs::metadata(path) {
-        info.file_size = meta.len();
-    }
+    let (img_mtime, file_size) = super::thumbnails::get_file_mtime_and_size(path);
+    info.file_size = file_size;
+    let mtime_for_thumb = if img_mtime > 0 {
+        img_mtime
+    } else {
+        effective_mtime
+    };
 
     let mut exif_width = None;
     let mut exif_height = None;
     let mut orientation = 1u32;
 
-    if let Ok(file) = fs::File::open(path) {
-        let mut bufreader = std::io::BufReader::new(file);
-        let exif_reader = exif::Reader::new();
-        if let Ok(exif_data) = exif_reader.read_from_container(&mut bufreader) {
-            if let Some(field) = exif_data.get_field(exif::Tag::Model, exif::In::PRIMARY) {
-                info.camera_model = field
-                    .display_value()
-                    .to_string()
-                    .trim_matches('"')
-                    .to_string();
-            }
-            if let Some(field) = exif_data.get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY)
-            {
-                info.date_taken = field
-                    .display_value()
-                    .to_string()
-                    .trim_matches('"')
-                    .to_string();
-            }
-            if let Some(field) = exif_data.get_field(exif::Tag::Orientation, exif::In::PRIMARY) {
-                if let Some(val) = field.value.get_uint(0) {
-                    orientation = val;
+    if !info.is_video {
+        if let Ok(file) = fs::File::open(path) {
+            let mut bufreader = std::io::BufReader::new(file);
+            let exif_reader = exif::Reader::new();
+            if let Ok(exif_data) = exif_reader.read_from_container(&mut bufreader) {
+                if let Some(field) = exif_data.get_field(exif::Tag::Model, exif::In::PRIMARY) {
+                    info.camera_model = field
+                        .display_value()
+                        .to_string()
+                        .trim_matches('"')
+                        .to_string();
                 }
-            }
-            if let (Some(lat_field), Some(lat_ref), Some(lon_field), Some(lon_ref)) = (
-                exif_data.get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY),
-                exif_data.get_field(exif::Tag::GPSLatitudeRef, exif::In::PRIMARY),
-                exif_data.get_field(exif::Tag::GPSLongitude, exif::In::PRIMARY),
-                exif_data.get_field(exif::Tag::GPSLongitudeRef, exif::In::PRIMARY),
-            ) {
-                if let (Some(lat), Some(lon)) = (
-                    parse_gps_coordinate(&lat_field.value, &lat_ref.display_value().to_string()),
-                    parse_gps_coordinate(&lon_field.value, &lon_ref.display_value().to_string()),
+                if let Some(field) = exif_data.get_field(exif::Tag::LensModel, exif::In::PRIMARY) {
+                    info.lens_model = field
+                        .display_value()
+                        .to_string()
+                        .trim_matches('"')
+                        .to_string();
+                }
+                if let Some(field) =
+                    exif_data.get_field(exif::Tag::PhotographicSensitivity, exif::In::PRIMARY)
+                {
+                    if let Some(val) = field.value.get_uint(0) {
+                        info.iso = val;
+                    }
+                }
+                if let Some(field) = exif_data.get_field(exif::Tag::FNumber, exif::In::PRIMARY) {
+                    if let Some(val) = extract_rational_f64(field) {
+                        info.aperture = (val * 100.0).round() / 100.0;
+                    }
+                }
+                if let Some(field) = exif_data.get_field(exif::Tag::ExposureTime, exif::In::PRIMARY)
+                {
+                    info.shutter_speed = field
+                        .display_value()
+                        .to_string()
+                        .trim_matches('"')
+                        .to_string();
+                }
+                if let Some(field) = exif_data.get_field(exif::Tag::FocalLength, exif::In::PRIMARY)
+                {
+                    if let Some(val) = extract_rational_f64(field) {
+                        info.focal_length = (val * 10.0).round() / 10.0;
+                    }
+                }
+                if let Some(field) =
+                    exif_data.get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY)
+                {
+                    info.date_taken = field
+                        .display_value()
+                        .to_string()
+                        .trim_matches('"')
+                        .to_string();
+                }
+                if let Some(field) = exif_data.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+                {
+                    if let Some(val) = field.value.get_uint(0) {
+                        orientation = val;
+                    }
+                }
+                if let (Some(lat_field), Some(lat_ref), Some(lon_field), Some(lon_ref)) = (
+                    exif_data.get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY),
+                    exif_data.get_field(exif::Tag::GPSLatitudeRef, exif::In::PRIMARY),
+                    exif_data.get_field(exif::Tag::GPSLongitude, exif::In::PRIMARY),
+                    exif_data.get_field(exif::Tag::GPSLongitudeRef, exif::In::PRIMARY),
                 ) {
-                    info.gps_location = Some((lat, lon));
+                    if let (Some(lat), Some(lon)) = (
+                        parse_gps_coordinate(
+                            &lat_field.value,
+                            &lat_ref.display_value().to_string(),
+                        ),
+                        parse_gps_coordinate(
+                            &lon_field.value,
+                            &lon_ref.display_value().to_string(),
+                        ),
+                    ) {
+                        info.gps_location = Some((lat, lon));
+                    }
                 }
-            }
-            if let Some(w_field) = exif_data
-                .get_field(exif::Tag::ImageWidth, exif::In::PRIMARY)
-                .or_else(|| exif_data.get_field(exif::Tag::PixelXDimension, exif::In::PRIMARY))
-            {
-                exif_width = w_field.value.get_uint(0);
-            }
-            if let Some(h_field) = exif_data
-                .get_field(exif::Tag::ImageLength, exif::In::PRIMARY)
-                .or_else(|| exif_data.get_field(exif::Tag::PixelYDimension, exif::In::PRIMARY))
-            {
-                exif_height = h_field.value.get_uint(0);
+                if let Some(w_field) = exif_data
+                    .get_field(exif::Tag::ImageWidth, exif::In::PRIMARY)
+                    .or_else(|| exif_data.get_field(exif::Tag::PixelXDimension, exif::In::PRIMARY))
+                {
+                    exif_width = w_field.value.get_uint(0);
+                }
+                if let Some(h_field) = exif_data
+                    .get_field(exif::Tag::ImageLength, exif::In::PRIMARY)
+                    .or_else(|| exif_data.get_field(exif::Tag::PixelYDimension, exif::In::PRIMARY))
+                {
+                    exif_height = h_field.value.get_uint(0);
+                }
             }
         }
     }
 
+    let (thumb_opt, decoded_dims) =
+        generate_thumbnail_with_meta(path, cache_dir, mtime_for_thumb, file_size, orientation);
+    info.thumbnail = thumb_opt.unwrap_or_default();
+
     if !info.is_video {
-        let mut dims = if let (Some(w), Some(h)) = (exif_width, exif_height) {
-            Some((w, h))
+        let mut dims = if let Some(d) = decoded_dims {
+            // decoded_dims already has orientation applied
+            Some(d)
+        } else if let (Some(w), Some(h)) = (exif_width, exif_height) {
+            let d = if (5..=8).contains(&orientation) {
+                (h, w)
+            } else {
+                (w, h)
+            };
+            Some(d)
         } else {
-            image::ImageReader::open(path)
+            let raw_dims = image::ImageReader::open(path)
                 .ok()
-                .and_then(|r| r.into_dimensions().ok())
+                .and_then(|r| r.into_dimensions().ok());
+            if (5..=8).contains(&orientation) {
+                raw_dims.map(|(w, h)| (h, w))
+            } else {
+                raw_dims
+            }
         };
 
-        // Swap width/height for rotated EXIF orientations 5..=8
-        if (5..=8).contains(&orientation) {
-            dims = dims.map(|(w, h)| (h, w));
-        }
-
-        if let Some((w, h)) = dims {
+        if let Some((w, h)) = dims.take() {
             info.width = w;
             info.height = h;
             if h > 0 {
@@ -236,17 +386,14 @@ fn process_single_file(path: &Path, cache_dir: &Path) -> Option<ImageInfo> {
         }
     }
 
-    info.thumbnail = generate_thumbnail(path, cache_dir).unwrap_or_default();
-
     let xmp_path = path.with_extension("xmp");
-    if xmp_path.exists() {
-        if let Ok(content) = fs::read_to_string(&xmp_path) {
-            if let Some(xmp) = super::xmp::parse_xmp_content(&content) {
-                info.rating = xmp.rating;
-                info.color_label = xmp.color_label;
-                info.flag_status = xmp.flag_status;
-                info.tags = xmp.tags;
-            }
+    if let Ok(content) = fs::read_to_string(&xmp_path) {
+        if let Some(xmp) = super::xmp::parse_xmp_content(&content) {
+            info.rating = xmp.rating;
+            info.color_label = xmp.color_label;
+            info.flag_status = xmp.flag_status;
+            info.tags = xmp.tags;
+            info.develop_settings = xmp.develop_settings;
         }
     }
 
@@ -336,9 +483,9 @@ pub async fn scan_folder(
     recursive: bool,
 ) -> Result<Vec<ImageInfo>, String> {
     log::info!("Starting folder scan: {} (recursive={})", path, recursive);
+    crate::register_scanned_root(Path::new(&path));
 
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let settings = super::settings::load_settings();
         let cache_dir = super::thumbnails::get_thumbnail_cache_dir();
 
         let files = collect_files(&path, recursive);
@@ -365,23 +512,29 @@ pub async fn scan_folder(
             }),
         );
 
+        let file_stats: Vec<(PathBuf, String, u64)> = files
+            .par_iter()
+            .map(|file_path| {
+                let path_str = file_path.to_string_lossy().to_string();
+                let norm_key = normalize_path_key(&path_str);
+                let mtime = get_effective_modified_time(file_path);
+                (file_path.clone(), norm_key, mtime)
+            })
+            .collect();
+
         let mut cached_paths = Vec::new();
         let mut uncached_files = Vec::new();
-        let mut file_paths_norm_set = HashSet::with_capacity(files.len());
+        let mut file_paths_norm_set = HashSet::with_capacity(file_stats.len());
 
-        for file_path in &files {
-            let path_str = file_path.to_string_lossy().to_string();
-            let norm_key = normalize_path_key(&path_str);
-            let mtime = get_effective_modified_time(file_path);
+        for (file_path, norm_key, mtime) in file_stats {
             file_paths_norm_set.insert(norm_key.clone());
-
             if let Some((db_exact_path, cached_mtime)) = db_mtimes_norm.get(&norm_key) {
                 if *cached_mtime == mtime {
                     cached_paths.push(db_exact_path.clone());
                     continue;
                 }
             }
-            uncached_files.push((file_path.clone(), mtime));
+            uncached_files.push((file_path, mtime));
         }
 
         let mut final_results = Vec::new();
@@ -393,38 +546,25 @@ pub async fn scan_folder(
             crate::db::get_images_by_paths(&cached_paths).unwrap_or_default()
         };
 
-        let worker_threads = settings.worker_count.clamp(1, 32) as usize;
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(worker_threads)
-            .build()
-            .ok();
-
         let cache_dir_ref = &cache_dir;
 
-        // Parallel thumbnail repair for cached entries
-        let updated_cached: Vec<(ImageInfo, u64)> = {
-            let mut repair = || {
-                cached_infos
-                    .par_iter_mut()
-                    .filter_map(|info| {
-                        if info.thumbnail.is_empty() || !Path::new(&info.thumbnail).exists() {
-                            if let Some(thumb) =
-                                generate_thumbnail(Path::new(&info.path), cache_dir_ref)
-                            {
-                                info.thumbnail = thumb;
-                                let mtime = get_effective_modified_time(Path::new(&info.path));
-                                return Some((info.clone(), mtime));
-                            }
-                        }
-                        None
-                    })
-                    .collect()
-            };
-            match pool {
-                Some(ref p) => p.install(repair),
-                None => repair(),
-            }
-        };
+        // Parallel thumbnail repair for cached entries using global Rayon pool
+        let updated_cached: Vec<(ImageInfo, u64)> = cached_infos
+            .par_iter_mut()
+            .filter_map(|info| {
+                if info.thumbnail.is_empty()
+                    || !fs::metadata(Path::new(&info.thumbnail))
+                        .is_ok_and(|m| m.is_file() && m.len() > 0)
+                {
+                    if let Some(thumb) = generate_thumbnail(Path::new(&info.path), cache_dir_ref) {
+                        info.thumbnail = thumb;
+                        let mtime = get_effective_modified_time(Path::new(&info.path));
+                        return Some((info.clone(), mtime));
+                    }
+                }
+                None
+            })
+            .collect();
 
         if !updated_cached.is_empty() {
             let to_save: Vec<(&ImageInfo, u64)> =
@@ -473,37 +613,28 @@ pub async fn scan_folder(
             1
         };
 
-        let new_infos: Vec<(ImageInfo, u64)> = {
-            let process_uncached = || {
-                uncached_files
-                    .par_iter()
-                    .filter_map(|(file_path, mtime)| {
-                        let path_str = file_path.to_string_lossy().to_string();
-                        let res = process_single_file(file_path, cache_dir_ref);
-                        if let Some(ref info) = res {
-                            let _ = tx.send(info.clone());
-                        }
-                        let current = counter.fetch_add(1, Ordering::SeqCst) + 1;
-                        if current.is_multiple_of(progress_step) || current == total || current == 1
-                        {
-                            let _ = app.emit(
-                                "scan-progress",
-                                serde_json::json!({
-                                    "current": current,
-                                    "total": total,
-                                    "current_file": path_str
-                                }),
-                            );
-                        }
-                        res.map(|info| (info, *mtime))
-                    })
-                    .collect()
-            };
-            match pool {
-                Some(ref p) => p.install(process_uncached),
-                None => process_uncached(),
-            }
-        };
+        let new_infos: Vec<(ImageInfo, u64)> = uncached_files
+            .par_iter()
+            .filter_map(|(file_path, mtime)| {
+                let path_str = file_path.to_string_lossy().to_string();
+                let res = process_single_file(file_path, cache_dir_ref, *mtime);
+                if let Some(ref info) = res {
+                    let _ = tx.send(info.clone());
+                }
+                let current = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                if current.is_multiple_of(progress_step) || current == total || current == 1 {
+                    let _ = app.emit(
+                        "scan-progress",
+                        serde_json::json!({
+                            "current": current,
+                            "total": total,
+                            "current_file": path_str
+                        }),
+                    );
+                }
+                res.map(|info| (info, *mtime))
+            })
+            .collect();
 
         drop(tx);
         let _ = batch_thread.join();
