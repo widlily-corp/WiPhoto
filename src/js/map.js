@@ -898,6 +898,7 @@ const WiPhotoMap = (() => {
       mapInstance.fitBounds(currentBounds, { padding: [40, 40] });
       hasFittedInitialBounds = true;
     } else {
+      hasFittedInitialBounds = false;
       updateClusters();
     }
   }

@@ -1204,4 +1204,34 @@ describe('WiPhotoMap Features & Contracts', () => {
 
     WiPhotoMap.destroy();
   });
+
+  it('9. Regression: transitioning from empty [] scan reset to GPS photos updates stats and markers', () => {
+    const h = createMapHarness();
+    const { WiPhotoMap, doc, L } = h;
+    WiPhotoMap.init();
+    const mapObj = L._stats.maps[0];
+    mapObj._setViewport(53.30, 58.90, 53.50, 59.10, 12);
+
+    // 1. Simulate welcome.js resetting gallery to [] at scan start
+    WiPhotoMap.render([]);
+    assert.equal(doc.getElementById('map-empty-state').classList.contains('hidden'), false);
+    assert.equal(doc.getElementById('map-stat-total').textContent, 'Всего: 0');
+
+    // 2. Simulate scanned Magnitogorsk photos arriving (3 with GPS, 1 without)
+    const batch = [
+      { path: 'C:\\demo\\mgn_01.jpg', filename: 'mgn_01.jpg', gps_location: [53.378783, 58.994806], date_taken: '2021-08-27 14:48:43', rating: 0 },
+      { path: 'C:\\demo\\mgn_02.jpg', filename: 'mgn_02.jpg', gps_location: [53.385456, 58.998131], date_taken: '2021-08-27 15:04:43', rating: 0 },
+      { path: 'C:\\demo\\mgn_04.jpg', filename: 'mgn_04.jpg', gps_location: null, date_taken: '', rating: 0 },
+      { path: 'C:\\demo\\mgn_05.jpg', filename: 'mgn_05.jpg', gps_location: [53.407200, 58.990811], date_taken: '2021-08-27 15:28:16', rating: 0 },
+    ];
+    WiPhotoMap.render(batch);
+    WiPhotoMap.updateClusters();
+
+    assert.equal(doc.getElementById('map-empty-state').classList.contains('hidden'), true);
+    assert.equal(doc.getElementById('map-stat-total').textContent, 'Всего: 3');
+    assert.equal(doc.getElementById('map-stat-visible').textContent, 'В кадре: 3');
+    assert.equal(WiPhotoMap.getStats().total, 3);
+    assert.equal(WiPhotoMap.getStats().geotaggedTotal, 3);
+    WiPhotoMap.destroy();
+  });
 });

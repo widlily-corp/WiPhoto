@@ -1011,6 +1011,14 @@ const Gallery = (() => {
     Logger.debug('Gallery', "applyFilters: filteredImages count: " + filteredImages.length);
     renderGrid(options.incremental);
     renderBreadcrumbAndChips();
+    // Keep active Map/Timeline views synchronized with live scan batches and filter updates
+    if (
+      typeof WiPhotoMap !== 'undefined'
+      && typeof WiPhotoMap.render === 'function'
+      && document.getElementById('view-map')?.classList.contains('active')
+    ) {
+      WiPhotoMap.render(filteredImages);
+    }
     if (!options.incremental && typeof Tags !== 'undefined') {
       Tags.renderGlobalTags();
     }
