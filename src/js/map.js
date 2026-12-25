@@ -697,7 +697,10 @@ const WiPhotoMap = (() => {
 
     tileLayer = L.tileLayer(theme.url, {
       maxZoom: theme.maxZoom,
-      attribution: theme.attribution
+      attribution: theme.attribution,
+      keepBuffer: 4,
+      updateWhenIdle: true,
+      updateWhenZooming: false
     });
     if (typeof tileLayer.addTo === 'function') {
       tileLayer.addTo(mapInstance);
@@ -773,13 +776,45 @@ const WiPhotoMap = (() => {
       mapInstance = L.map('map-container', {
         center: [55.7558, 37.6173],
         zoom: 4,
-        zoomControl: true
+        zoomControl: true,
+        dragging: true,
+        inertia: true,
+        inertiaDeceleration: 2800,
+        inertiaMaxSpeed: 1800,
+        easeLinearity: 0.2,
+        wheelDebounceTime: 40,
+        wheelPxPerZoomLevel: 120,
+        scrollWheelZoom: true,
+        doubleClickZoom: true,
+        boxZoom: false,
+        tap: false,
+        worldCopyJump: true,
+        maxBounds: [[-85, -180], [85, 180]],
+        maxBoundsViscosity: 0.75,
+        preferCanvas: true
+      });
+
+      // Prevent native HTML5 image drag from hijacking map panning in WebView2
+      addDomListener(container, 'dragstart', (e) => {
+        if (e && typeof e.preventDefault === 'function') {
+          e.preventDefault();
+        }
       });
 
       mountTileLayer();
 
       markerLayerGroup = L.layerGroup().addTo(mapInstance);
       routeLayerGroup = L.layerGroup().addTo(mapInstance);
+
+      mapInstance.on('dragstart', () => {
+        if (isTourPlaying) {
+          stopTour();
+        }
+        if (focusPopupTimer) {
+          clearTimeout(focusPopupTimer);
+          focusPopupTimer = null;
+        }
+      });
 
       mapInstance.on('moveend zoomend', () => {
         scheduleViewportUpdate();
@@ -957,12 +992,18 @@ const WiPhotoMap = (() => {
 
     const container = getEl('map-container');
     if (container && container.clientWidth > 0 && container.clientHeight > 0) {
-      applyMapBoundsOnce();
-    } else {
+      if (!hasFittedInitialBounds || currentBounds.length === 0) {
+        applyMapBoundsOnce();
+      } else {
+        scheduleViewportUpdate();
+      }
+    } else if (!hasFittedInitialBounds || currentBounds.length === 0) {
       initFitRafId = scheduleRaf(() => {
         initFitRafId = null;
         applyMapBoundsOnce();
       });
+    } else {
+      scheduleViewportUpdate();
     }
   }
 
